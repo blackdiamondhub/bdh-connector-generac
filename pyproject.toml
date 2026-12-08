@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bdh-connector-generac"
+version = "0.1.0b1"
+description = "BlackDiamondHub connector: a Generac standby generator through Mobile Link (read-only)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+dependencies = [
+    "bdh-sdk>=0.66.0b4,<1",
+    # client.py only: the HTTP transports and the Auth0 DPoP key (ES256).
+    "requests>=2.31,<3",
+    "cryptography>=42",
+]
+
+[project.urls]
+Source = "https://github.com/blackdiamondhub/bdh-connector-generac"
+
+[project.entry-points."blackdiamondhub.plugins"]
+generac = "generac.plugin:spec"
+
+[tool.setuptools.packages.find]
+include = ["generac", "generac.*"]
+
+[tool.setuptools.package-data]
+generac = ["connector/knowledge/*.md", "connector/knowledge/fixtures/*.json", "connector/knowledge/replay/*.json"]

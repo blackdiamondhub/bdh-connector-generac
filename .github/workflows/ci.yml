@@ -1,0 +1,19 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  hub:
+    # TEMP: v0.66.0b4 (generator/1 and the beta runtime channel) until v0 has them; then back to @v0.
+    uses: blackdiamondhub/bdh-sdk/.github/workflows/app-ci.yml@v0.66.0b4
+    with:
+      app_id: generac
+      sdk_ref: v0.66.0b4
+      # No browser tests: the connector has no pages.
+      selenium: false

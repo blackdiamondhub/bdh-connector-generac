@@ -1,0 +1,16 @@
+[
+  {
+    "apparatusId": 100001,
+    "name": "Test Generator",
+    "serialNumber": "TESTSERIAL0001",
+    "modelNumber": "TEST-MODEL-1",
+    "type": 0
+  },
+  {
+    "apparatusId": 100002,
+    "name": "Test Propane Tank",
+    "serialNumber": "TESTTANK0001",
+    "modelNumber": "TEST-TANK-1",
+    "type": 2
+  }
+]

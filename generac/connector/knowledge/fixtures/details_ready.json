@@ -1,0 +1,26 @@
+{
+  "apparatusId": 100001,
+  "name": "Test Generator",
+  "serialNumber": "TESTSERIAL0001",
+  "modelNumber": "TEST-MODEL-1",
+  "panelId": 22,
+  "type": 0,
+  "apparatusStatus": 1,
+  "statusLabel": "Ready to run",
+  "statusText": "Your generator is ready to run.",
+  "eCodeLabel": null,
+  "alarmEcodeLabel": null,
+  "isConnected": true,
+  "isConnecting": false,
+  "showWarning": false,
+  "hasMaintenanceAlert": false,
+  "lastSeen": "2026-12-01T12:00:00Z",
+  "deviceType": "eth",
+  "subscription": {"type": 2, "isDunning": false},
+  "properties": [
+    {"name": "Battery Voltage", "value": "13.2", "type": 70},
+    {"name": "Run Hours", "value": "77", "type": 71},
+    {"name": "Protection Time", "value": "1820.5", "type": 32},
+    {"name": "Exercise Duration", "value": "12", "type": 95}
+  ]
+}

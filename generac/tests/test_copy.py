@@ -1,0 +1,121 @@
+"""The words: verbatim from ux-copy.md, site-time formatting, banned words, no power words on plain runs."""
+
+import inspect
+import re
+import unittest
+from zoneinfo import ZoneInfo
+
+from generac.connector import contract
+from generac.connector import copy as words
+from generac.tests.rig import SUNDAY
+
+SP = ZoneInfo("America/Phoenix")  # the Sun Peaks workaround zone (MST all year)
+POWER = re.compile(r"\b(power|outage|utility|mains|grid)\b", re.I)
+
+
+def _strings(module):
+    out = []
+    for name, value in vars(module).items():
+        if name.startswith("_") or name == "BANNED":
+            continue
+        if isinstance(value, str):
+            out.append(value)
+        elif isinstance(value, (tuple, list, dict)):
+            out.extend(_flatten(value))
+    return out
+
+
+def _flatten(value):
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [s for v in list(value.keys()) + list(value.values()) for s in _flatten(v)]
+    if isinstance(value, (tuple, list)):
+        return [s for v in value for s in _flatten(v)]
+    if hasattr(value, "label"):
+        return [s for s in (getattr(value, "label", ""), getattr(value, "help", "")) if isinstance(s, str)]
+    return []
+
+
+def _rendered():
+    """Every note and signal text, rendered with sample values."""
+    now, end = SUNDAY + 900, SUNDAY + 900
+    out = [
+        *words.note_exercise_ok(SUNDAY, end, SP, now, battery_v=13.2),
+        *words.note_power_out(SUNDAY, SUNDAY, SP, now),
+        *words.note_running(SUNDAY, SP, now),
+        *words.note_power_back(SUNDAY, end, SP, now),
+        *words.note_stopped(SUNDAY, end, SP, now),
+        words.fault_text("Low Oil Pressure"), words.fault_text(None),
+        words.warning_text("Battery Problem", 4), words.warning_text(None, 4),
+        words.battery_low_text(11.9),
+        words.device_link_text(SUNDAY, SP, now, False), words.device_link_text(SUNDAY, SP, now, True),
+        words.not_heard_text(SUNDAY, SP, now),
+        words.outage_not_running_text(SUNDAY, SP, now),
+        words.exercise_missed_text(SUNDAY, SP, now), words.exercise_missed_text(SUNDAY, SP, now, second=True),
+        words.exercise_unconfirmed_text(SUNDAY, SP, now),
+    ]
+    for reason in ("refused", "mfa", "blocked", "unexpected"):
+        out.extend(words.note_signin(reason, SUNDAY + 86400, SP, now))
+        out.append(words.login_text(reason, SUNDAY + 86400, SP, now))
+    return _flatten(out)
+
+
+class FormattingTests(unittest.TestCase):
+    def test_site_time_is_12_hour_with_the_zone(self):
+        self.assertEqual(words.clock(SUNDAY, SP), "12:04 PM MST")
+
+    def test_ranges_put_one_zone_at_the_end(self):
+        self.assertEqual(words.time_range(SUNDAY, SUNDAY + 15 * 60, SP), "12:04–12:19 PM MST")
+        self.assertEqual(words.time_range(SUNDAY - 6 * 60, SUNDAY + 9 * 60, SP), "11:58 AM–12:13 PM MST")
+
+    def test_days_and_durations(self):
+        self.assertEqual(words.day(SUNDAY, SP, SUNDAY + 60), "Today")
+        self.assertEqual(words.day(SUNDAY, SP, SUNDAY + 86400), "Yesterday")
+        self.assertEqual(words.day(SUNDAY, SP, SUNDAY + 3 * 86400), "Sun, Dec 13")
+        self.assertEqual(words.duration(30), "under 1 min")
+        self.assertEqual(words.duration(15 * 60), "15 min")
+        self.assertEqual(words.duration(134 * 60), "2 h 14 min")
+        self.assertEqual(words.duration(3 * 3600), "3 h")
+
+    def test_exercise_ok_note(self):
+        title, body = words.note_exercise_ok(SUNDAY, SUNDAY + 15 * 60, SP, SUNDAY + 16 * 60, battery_v=13.2)
+        self.assertEqual(title, "Generator exercise OK")
+        self.assertEqual(body, "Ran 15 min on Today, 12:04–12:19 PM MST, and is back to Ready. Battery 13.2 V.")
+
+    def test_no_iso_dates_or_iana_names(self):
+        for s in _rendered():
+            self.assertNotRegex(s, r"\d{4}-\d{2}-\d{2}")
+            self.assertNotIn("America/", s)
+            self.assertNotRegex(s, r"UTC[+-]")
+
+
+class WordTests(unittest.TestCase):
+    def test_no_banned_words_anywhere(self):
+        everything = _strings(words) + _strings(contract) + _rendered()
+        for s in everything:
+            for banned in words.BANNED:
+                self.assertNotRegex(s.lower(), rf"\b{re.escape(banned)}\b", s)
+
+    def test_running_and_stopped_never_mention_power(self):
+        for title, body in (words.note_running(SUNDAY, SP, SUNDAY + 60),
+                            words.note_stopped(SUNDAY, SUNDAY + 900, SP, SUNDAY + 960),
+                            words.note_stopped(SUNDAY, SUNDAY + 900, SP, SUNDAY + 960, back_to_ready=False)):
+            self.assertNotRegex(title, POWER)
+            self.assertNotRegex(body, POWER)
+
+    def test_battery_or_charger_warnings_are_the_urgent_ones(self):
+        for label in ("Battery Problem", "LOW BATTERY", "Charger Warning", "battery charger fault."):
+            self.assertTrue(words.is_battery_alarm(label), label)
+        for label in (None, "", "Change Oil", "Service Due", "Overcrank", "x" * 61):
+            self.assertFalse(words.is_battery_alarm(label), label)
+
+    def test_settings_copy_is_the_contract_copy(self):
+        self.assertIs(words.S_EMAIL, contract.S_EMAIL)
+        self.assertEqual(words.S_CONFIRM_POWER_OUT[0], "Notify when the generator starts")
+
+    def test_how_tos_have_a_title_and_steps(self):
+        for name, value in inspect.getmembers(words):
+            if name.startswith("HOWTO_"):
+                title, steps = value
+                self.assertTrue(title and steps, name)
