@@ -6,7 +6,7 @@ future exercise-schedule control lands here in its own version (plan §2.2).
 
 from bdh_sdk import Setting
 from bdh_sdk.appliance_contracts import NUM, STR, Extension, SensorDef
-from bdh_sdk.plugins import BOOL, CHOICE, SECRET
+from bdh_sdk.plugins import BOOL, CHOICE, SECRET, TEXT
 from bdh_sdk.plugins import STR as TEXT_SETTING
 
 BASE = "generator/1"
@@ -40,25 +40,25 @@ S_CONFIRM_EXERCISE = ("Confirm each exercise",
                       "Sends a quiet phone notification a few minutes after each exercise that finishes normally. "
                       "Problems are always sent, whatever this says. Needs Settings → Phone notifications.")
 S_CONFIRM_POWER_OUT = ("Notify when the generator starts",
-                       "Sends a quiet phone notification when the generator starts outside its exercise time, saying "
-                       "\"Power is out\" when Mobile Link confirms an outage. If the power is out and the generator "
-                       "isn't running, you always get an urgent alert, whatever this says.")
+                       "Sends a quiet phone notification when the generator starts outside its exercise time. Mobile "
+                       "Link doesn't say whether the power is out, so the notification doesn't either.")
 S_CONFIRM_POWER_BACK = ("Notify when the generator stops after running",
                         "Sends a quiet phone notification when the generator stops after running outside its "
-                        "exercise time, saying how long it ran, and \"Power back on\" when Mobile Link confirms the "
-                        "power came back. Problems are always sent, whatever this says.")
-# Engineer copy, pending bdh-ux (staff settings for plan §4.5 and the sample backend).
-S_EXERCISE_MODE = ("If Mobile Link won't share the exercise schedule",
-                   "Mobile Link's own schedule is always used when the hub can read it. Otherwise the hub can use "
-                   "the schedule below, once you've checked it against the generator's controller, or not check "
-                   "exercises at all.")
-EXERCISE_MODE_CHOICES = (("unavailable", "Don't check exercises"), ("configured", "Use the schedule below"))
-S_EXERCISE_SCHEDULE = ("Exercise schedule (UTC)",
-                       "Only used when Mobile Link won't share it. Weekly, as day and UTC time, e.g. \"Sun 19:04\".")
-S_VENDOR = ("Data source", "Mobile Link for the real generator, or sample data to try the hub without one.")
-VENDOR_CHOICES = (("mobilelink", "Mobile Link"), ("sample", "Sample data"))
-
-
+                        "exercise time, saying how long it ran. Problems are always sent, whatever this says.")
+S_EXERCISE_MODE = ("If Mobile Link has no exercise schedule",
+                   "The hub uses Mobile Link's exercise schedule whenever it can read it. If it can't, the hub can "
+                   "use the day and time below, once you've checked them on the generator's controller, or not "
+                   "check exercises.")
+EXERCISE_MODE_CHOICES = (("unavailable", "Don't check exercises"), ("configured", "Use the day and time below"))
+S_EXERCISE_SCHEDULE = ("Exercise day and time",
+                       "Only used when Mobile Link has no schedule. Enter it as the generator's controller shows it, "
+                       "in lodge time, e.g. \"Sun 12:04 PM\".")
+EXERCISE_SCHEDULE_PLACEHOLDER = "Sun 12:04 PM"
+EXERCISE_SCHEDULE_ERROR = "Use a day and a time, like Sun 12:04 PM."
+S_VENDOR = ("Data source",
+            "Mobile Link for the real generator. Sample data shows a made-up generator, for trying the hub without "
+            "one; don't use it at the lodge.")
+VENDOR_CHOICES = (("mobilelink", "Mobile Link"), ("sample", "Sample data (not a real generator)"))
 
 #: Defaults (lead, pending Stefan where noted in the plan): 12.2 V, 48 h, notes on, exercise mode (b).
 DEFAULTS = {"email": "", "low_battery_v": "12.2", "not_heard_h": "48", "confirm_exercise": True,
@@ -70,6 +70,10 @@ def _s(key, copy, type, **kw):
     return Setting(key, copy[0], type, help=copy[1], **kw)
 
 
+# The exercise day and time is lodge-local text ("Sun 12:04 PM" or "Sun 12:04"), read by exercise.parse_local;
+# each occurrence becomes UTC on its own date. The hub builds a container app's settings from its manifest, so a
+# parse() override here would never run at save time: there is no app-side validation hook in this SDK. An
+# unreadable value means exercises aren't checked (logged once), and EXERCISE_SCHEDULE_ERROR waits for that hook.
 SETTINGS = (
     _s("email", S_EMAIL, TEXT_SETTING, default=DEFAULTS["email"]),
     _s("password", S_PASSWORD, SECRET),
@@ -79,6 +83,7 @@ SETTINGS = (
     _s("confirm_power_out", S_CONFIRM_POWER_OUT, BOOL, default=DEFAULTS["confirm_power_out"]),
     _s("confirm_power_back", S_CONFIRM_POWER_BACK, BOOL, default=DEFAULTS["confirm_power_back"]),
     _s("exercise_mode", S_EXERCISE_MODE, CHOICE, default=DEFAULTS["exercise_mode"], choices=EXERCISE_MODE_CHOICES),
-    _s("exercise_schedule", S_EXERCISE_SCHEDULE, TEXT_SETTING, default=DEFAULTS["exercise_schedule"]),
+    _s("exercise_schedule", S_EXERCISE_SCHEDULE, TEXT, default=DEFAULTS["exercise_schedule"],
+       max_length=24, placeholder=EXERCISE_SCHEDULE_PLACEHOLDER),
     _s("vendor", S_VENDOR, CHOICE, default=DEFAULTS["vendor"], choices=VENDOR_CHOICES),
 )

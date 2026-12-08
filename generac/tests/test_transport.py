@@ -101,10 +101,67 @@ class AuthGuardTests(unittest.TestCase):
         with self.assertRaises(client.ForbiddenRequest):
             self.check("token", "POST", f"https://{client.AUTH_HOST}/oauth/token", body=b'{"x":"hunter2-secret"}')
 
+    def _jar(self, *cookies):
+        import http.cookiejar as cj
+        for name, value, domain in cookies:
+            self.t.session.cookies.set_cookie(cj.Cookie(0, name, value, None, False, domain, False, False, "/",
+                                                        True, True, None, False, None, None, {}))
+
+    def test_only_auth0_session_cookies_on_the_form_steps(self):
+        self._jar(("auth0", "a1", client.AUTH_HOST), ("did", "d1", client.AUTH_HOST))
+        form = f"https://{client.AUTH_HOST}/u/login/identifier?state=s"
+        self.check("identifier", "POST", form, headers={"Cookie": "auth0=a1; did=d1"}, body=b"x")
+        self.check("resume", "GET", f"https://{client.AUTH_HOST}/authorize/resume?state=s",
+                   headers={"Cookie": "auth0=a1"})
+        refused = (
+            ("identifier", "POST", form, "auth0=a1; other=o1"),     # a name outside the allowlist
+            ("identifier", "POST", form, "auth0=forged"),           # a value the jar doesn't hold
+            ("identifier", "POST", form, "auth0"),                  # malformed
+            ("token", "POST", f"https://{client.AUTH_HOST}/oauth/token", "auth0=a1"),  # never on the token step
+            ("authorize", "GET", f"https://{client.AUTH_HOST}/authorize", "auth0=a1"),
+        )
+        for step, method, url, cookie in refused:
+            with self.assertRaises(client.ForbiddenRequest, msg=(step, cookie)):
+                self.check(step, method, url, headers={"Cookie": cookie}, body=b"x" if method == "POST" else None)
+
+    def test_the_jar_keeps_only_host_only_auth0_cookies(self):
+        policy = self.t.session.cookies._policy
+        import http.cookiejar as cj
+        req = type("R", (), {"get_full_url": lambda s: f"https://{client.AUTH_HOST}/authorize",
+                             "get_host": lambda s: client.AUTH_HOST, "unverifiable": False,
+                             "get_type": lambda s: "https", "type": "https", "host": client.AUTH_HOST,
+                             "is_unverifiable": lambda s: False})()
+
+        def ck(name, domain, specified=False):
+            return cj.Cookie(0, name, "v", None, False, domain, specified, domain.startswith("."), "/", True,
+                             True, None, False, None, None, {})
+        self.assertTrue(policy.set_ok(ck("auth0", client.AUTH_HOST), req))
+        self.assertFalse(policy.set_ok(ck("tracker", client.AUTH_HOST), req))
+        self.assertFalse(policy.set_ok(ck("auth0", ".ecobee.com", True), req))
+
+
+class CallbackTests(unittest.TestCase):
+    def loc(self, location):
+        resp = requests.Response()
+        resp.status_code = 302
+        resp.headers["Location"] = location
+        return client._location(resp, "resume")
+
+    def test_only_the_exact_callback(self):
+        self.assertEqual(self.loc(f"{client.REDIRECT_URI}?code=c&state=s"), ("callback", {"code": "c", "state": "s"}))
+        for bad in (f"{client.REDIRECT_URI}x?code=c&state=s", f"{client.REDIRECT_URI}/../x?code=c&state=s",
+                    f"{client.REDIRECT_URI}?code=c&state=s#f", f"{client.REDIRECT_URI}?code=c&state=s&extra=1",
+                    f"{client.REDIRECT_URI}?error=access_denied&state=s", f"{client.REDIRECT_URI}?code=c",
+                    "com.generac.mobilelink.auth0://evil.example/ios/com.generac.mobilelink/callback?code=c&state=s",
+                    "evil://auth.ecobee.com/ios/com.generac.mobilelink/callback?code=c&state=s",
+                    "http://auth.ecobee.com/authorize/resume?state=s"):
+            with self.assertRaises(client.UnexpectedAuthFlow, msg=bad):
+                self.loc(bad)
+
 
 class FakeCloudTests(Rig):
     def test_a_normal_run_only_uses_allowed_steps_and_routes(self):
-        self.settings["exercise_mode"] = "schedule"
+        self.settings["exercise_mode"] = "unavailable"
         self.connect()
         self.run_for(8 * 86400)
         allowed = set(client.ROUTES) | set(client.AUTH_STEPS)

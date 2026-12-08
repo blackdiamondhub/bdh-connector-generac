@@ -97,7 +97,7 @@ GUEST_SERVICE = "The backup generator is due for routine service. It's working n
 GUEST_QUIET = "The backup generator isn't reporting right now. Nothing for you to do."
 GUEST_OUTAGE = "The power is out and the backup generator isn't running. The admin has been told."
 
-TRY_AGAIN = f"Saving the password again in {SETTINGS_PATH} makes it try again."
+TRY_AGAIN = f"The hub tries again when the email or password in {SETTINGS_PATH} changes."
 
 
 def fault_text(label):
@@ -194,7 +194,7 @@ def login_text(reason, retry_at=None, tz=None, now=None):
     if retry_at is not None:
         return (f"Mobile Link is refusing sign-ins from the hub for now. "
                 f"The hub tries again by itself at {when(retry_at, tz, now)}.")
-    return "Mobile Link is refusing sign-ins from the hub for now. " + TRY_AGAIN
+    return "Mobile Link is refusing sign-ins from the hub for now. The hub tries again by itself later."
 
 
 # -- A.2 how-tos: (title, steps) ------------------------------------------------------------------
@@ -355,13 +355,14 @@ def note_signin(reason, retry_at=None, tz=None, now=None):
     if retry_at is not None:
         return T_SIGNIN, ("Mobile Link is refusing sign-ins from the hub for now. "
                           f"The hub tries again by itself at {when(retry_at, tz, now)}.")
-    return T_SIGNIN, "Mobile Link is refusing sign-ins from the hub for now. " + TRY_AGAIN
+    return T_SIGNIN, "Mobile Link is refusing sign-ins from the hub for now. The hub tries again by itself later."
 
 
 # -- D. settings: the copy lives in contract.py (the hub imports it with plugin.py) -----------------
 
 from .contract import (EXERCISE_MODE_CHOICES, LOW_BATTERY_CHOICES, NOT_HEARD_CHOICES, S_CONFIRM_EXERCISE,  # noqa: E402,F401
-                       S_CONFIRM_POWER_BACK, S_CONFIRM_POWER_OUT, S_EMAIL, S_EXERCISE_MODE, S_EXERCISE_SCHEDULE,
+                       S_CONFIRM_POWER_BACK, S_CONFIRM_POWER_OUT, EXERCISE_SCHEDULE_ERROR, EXERCISE_SCHEDULE_PLACEHOLDER,
+                       S_EMAIL, S_EXERCISE_MODE, S_EXERCISE_SCHEDULE,
                        S_LOW_BATTERY, S_NOT_HEARD, S_PASSWORD, S_VENDOR, VENDOR_CHOICES)
 
 #: Words never used in anything the connector shows (ux-copy §0).

@@ -18,7 +18,7 @@ import json
 import sys
 from pathlib import Path
 
-from generac.tests.rig import SUNDAY, Rig
+from generac.tests.rig import SUNDAY, Rig, ts
 
 REPLAY = Path(__file__).resolve().parents[1] / "connector" / "knowledge" / "replay"
 H = 3600
@@ -64,11 +64,16 @@ class _Recorder(Rig):
         return out
 
 
-def _scenario(setup, seconds):
+NIGHT = ts(2026, 12, 9, 9)  # Wednesday 02:00 at Sun Peaks (UTC-7): inside the hub's night window
+
+
+def _scenario(setup, seconds, start=None):
     r = _Recorder()
+    if start is not None:
+        r.start = start
     r.setUp()
     try:
-        r.settings["exercise_mode"] = "schedule"
+        r.settings["exercise_mode"] = "unavailable"
         r.connect()
         setup(r, r.clock.t)
         return r.record(seconds)
@@ -95,16 +100,35 @@ def comms_lost(r, t):
     r.cloud.at(t + 8.5 * H, isConnected=True, apparatusStatus=1, statusLabel="Ready", lastSeen=t + 8.5 * H)
 
 
+def night_fault(r, t):
+    """A fault at 02:00 lodge time that stays (the hub pushes urgent problems at night)."""
+    r.cloud.at(t + 10 * 60, apparatusStatus=5, statusLabel="Fault", alarmEcodeLabel="Overcrank")
+
+
+def night_off(r, t):
+    """Switched off at 02:00 lodge time, back in auto an hour later."""
+    r.cloud.at(t + 10 * 60, apparatusStatus=8, statusLabel="Switched off")
+    r.cloud.at(t + 70 * 60, apparatusStatus=1, statusLabel="Ready")
+
+
+def maintenance(r, t):
+    """Mobile Link's maintenance flag goes up (a maintenance signal; the hub sends no push for it)."""
+    r.cloud.at(t + 10 * 60, hasMaintenanceAlert=True)
+
+
 SCENARIOS = {
-    "exercise_ok": (exercise_ok, 4 * H),
-    "fault": (fault, 3 * H),
-    "comms_lost": (comms_lost, 10 * H),
+    "exercise_ok": (exercise_ok, 4 * H, None),
+    "fault": (fault, 3 * H, None),
+    "comms_lost": (comms_lost, 10 * H, None),
+    "night_fault": (night_fault, 1 * H, NIGHT),
+    "night_off": (night_off, 2 * H, NIGHT),
+    "maintenance": (maintenance, 1 * H, None),
 }
 
 
 def produce(name):
-    setup, seconds = SCENARIOS[name]
-    return _scenario(setup, seconds)
+    setup, seconds, start = SCENARIOS[name]
+    return _scenario(setup, seconds, start)
 
 
 def dump(entries):

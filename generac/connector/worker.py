@@ -53,6 +53,7 @@ HISTORY_PAGE = 20
 HISTORY_PAGES = 10
 BUDGET_MARGIN_S = 30
 NOTE_RUN_AFTER_S = 5 * 60
+MAX_EVENTS = 100
 VAULT_RETRY_S = 60
 IDLE_S = 300
 
@@ -134,6 +135,7 @@ class Connector:
             st = {}
         for k in ("signals", "exercise", "notes", "run", "disabled", "accepted", "due"):
             st.setdefault(k, {})
+        st.setdefault("events", [])
         return st
 
     def _build_vendor(self, vault):
@@ -167,9 +169,10 @@ class Connector:
     @property
     def exercise(self):
         s = self.settings
-        sig = (s["exercise_mode"], s["exercise_schedule"], id(self.state["exercise"]))
+        tz = self.tzinfo()
+        sig = (s["exercise_mode"], s["exercise_schedule"], str(tz), id(self.state["exercise"]))
         if self._ex is None or self._ex_sig != sig:
-            self._ex = Exercise(self.state["exercise"], s["exercise_mode"], s["exercise_schedule"])
+            self._ex = Exercise(self.state["exercise"], s["exercise_mode"], s["exercise_schedule"], tz)
             self._ex_sig = sig
         return self._ex
 
@@ -213,7 +216,7 @@ class Connector:
             log.info("settings not read (%s); using the last ones", type(exc).__name__)
             return None
         self.settings.update(fresh)
-        if fresh["vendor"] != old_vendor and self.deliver is None:
+        if fresh["vendor"] != old_vendor:
             self._build_vendor(self._vault)
         return None
 
@@ -222,6 +225,10 @@ class Connector:
         epoch = self.gate.epoch
         if chk.fenced or (self.state.get("epoch") and epoch != self.state.get("epoch")):
             self._new_epoch(epoch)
+        if self.state.get("vendor") != self.vendor_kind:
+            # Sample <-> live (persisted, so a restart after the switch is fenced too).
+            self._reset_binding("the data source changed")
+            self.state["vendor"] = self.vendor_kind
         if chk.status == "vault_error":
             return VAULT_RETRY_S
         if chk.status == "absent":
@@ -253,12 +260,44 @@ class Connector:
     def _new_epoch(self, epoch):
         if self.state.get("epoch") == epoch:
             return
-        log.info("new account binding: earlier notes are dropped and readings start afresh")
+        self._reset_binding("new account binding")
         self.state["epoch"] = epoch
-        self.state["first_good_read_at"] = None
-        self.state["run"] = {}
-        self.state.pop("last_status", None)
-        self.outbox.fence(epoch)
+
+    def _reset_binding(self, why):
+        """Forget everything learned about the old account's generator; nothing leaves until it is bound again.
+
+        Cleared: the cached generator, its registration, signal and exercise state, the run, the
+        route and timing state, unsent events and queued notes. Bound again only by a successful
+        list under the current account and data source, then a registration the hub connects.
+        """
+        st = self.state
+        if st.get("apparatus") or st.get("bound") or st.get("first_good_read_at") or st["notes"].get("outbox"):
+            log.info("%s: earlier notes and events are dropped and readings start afresh", why)
+        for k in ("signals", "exercise", "run", "disabled", "accepted", "due"):
+            st[k] = {}
+        for k in ("apparatus", "listed", "bound", "hist_cursor", "last_status", "first_good_read_at"):
+            st.pop(k, None)
+        st["events"] = []
+        self.outbox.clear()
+        self.key = None
+        self.next_register = 0.0
+        self.prev_read = None
+        self.last_details = None
+        self.fails = 0
+        self._ex = None
+
+    def _binding(self):
+        return {"epoch": self.state.get("epoch"), "vendor": self.vendor_kind}
+
+    def _live_key(self):
+        """The appliance key, only while it is bound to the generator listed under the current account."""
+        b, listed = self.state.get("bound"), self.state.get("listed")
+        cur = self._binding()
+        if not self.key or not b or not listed or not cur["epoch"]:
+            return None
+        if any(b.get(k) != cur[k] or listed.get(k) != cur[k] for k in cur) or b.get("id") != listed.get("id"):
+            return None
+        return self.key
 
     def _signin_problem(self, now):
         """The one-time sign-in note, and login_expired on the appliance while it applies."""
@@ -274,7 +313,8 @@ class Connector:
             if ok:
                 self.gate.mark_noted()
         problem = self.gate.signin_problem()
-        if problem and self.key:
+        key = self._live_key()
+        if problem and key:
             reason, retry = problem
             sig = signals.make("login_expired", ap.CHECK, words.login_text(reason, retry, self.tzinfo(), now),
                                words.GUEST_QUIET, words.HOWTO_SIGNIN)
@@ -283,11 +323,17 @@ class Connector:
     # -- vendor reads ------------------------------------------------------------------------------
 
     def _call(self, name, fn, now):
-        """A Mobile Link call; (ok, value). Rate limits, 401s and refusals are handled here."""
+        """A Mobile Link call; (ok, value). Rate limits, 401s and refusals are handled here.
+
+        Nothing is sent while a Mobile Link cooldown (Retry-After or the no-header backoff) runs,
+        checked before every single request, so a 429 on one read stops the rest of the pass.
+        """
+        if self.gate.ml_wait(self.clock()) > 0:
+            return False, "rate"
         try:
             value = fn()
         except client.RateLimited as exc:
-            self.gate.rate_limited(exc.retry_after, now)
+            self.gate.rate_limited(exc.retry_after, self.clock())
             log.warning("Mobile Link asked the hub to slow down (%s)", name)
             return False, "rate"
         except session.NeedsLogin:
@@ -295,7 +341,7 @@ class Connector:
         except client.NotAuthorized:
             self.gate.rejected(now)
             return False, "login"
-        except client.EndpointRefused as exc:
+        except client.EndpointRefused as exc:  # includes RouteRefused: an optional route's 401
             return False, f"refused{exc.status}"
         except client.ForbiddenRequest as exc:
             log.error("request blocked by the transport guard (%s): %s", name, exc.detail)
@@ -307,34 +353,50 @@ class Connector:
         return True, value
 
     def _apparatus(self, now):
-        due = self.state["due"]
-        if self.state.get("apparatus") and now < due.get("list", 0):
-            return self.state["apparatus"]
+        st = self.state
+        due = st["due"]
+        cur = self._binding()
+        listed = st.get("listed") or {}
+        fresh = bool(st.get("apparatus")) and all(listed.get(k) == v for k, v in cur.items())
+        if fresh and now < due.get("list", 0):
+            return st["apparatus"]
         ok, raw = self._call("list", self.api.apparatus_list, now)
         if not ok:
-            return self.state.get("apparatus") if raw != "login" else None
+            # Only a generator listed under this account and data source is ever used.
+            return st["apparatus"] if fresh and raw != "login" else None
         found = client.parse_list(raw)
-        due["list"] = now + LIST_S
         if not found:
             log.warning("no generator on this Mobile Link account")
-            self.state["apparatus"] = None
+            if st.get("apparatus") or st.get("bound"):
+                self._reset_binding("the generator is gone from the account")
+            st["apparatus"] = None
+            st["due"]["list"] = now + LIST_S
             return None
         if len(found) > 1:
             client.log_once("many", "%s generators on the account; reporting the first", len(found))
         a = found[0]
-        self.state["apparatus"] = {"id": a.apparatus_id, "name": a.name}
-        return self.state["apparatus"]
+        old = st.get("apparatus")
+        if (old and old.get("id") != a.apparatus_id) or (st.get("bound") and st["bound"].get("id") != a.apparatus_id):
+            self._reset_binding("a different generator")
+        st["apparatus"] = {"id": a.apparatus_id, "name": a.name}
+        st["listed"] = dict(cur, id=a.apparatus_id)
+        st["due"]["list"] = now + LIST_S
+        return st["apparatus"]
 
     def _register(self, now, d, app):
-        if self.key and now < self.next_register:
+        if self._live_key() and now < self.next_register:
             return self.key
         name = (app.get("name") or d.name or "Generator")[:80]
         reg = ap.register(str(d.apparatus_id), contract.BASE, name, identity=reads.identity(d), extends=contract.ID)
         self.next_register = now + (REGISTER_S if reg.status == "connected" else 60)
         self.key = reg.key if reg.status == "connected" else None
+        if self.key and d.apparatus_id == (self.state.get("listed") or {}).get("id"):
+            self.state["bound"] = dict(self._binding(), id=d.apparatus_id, key=self.key)
+        elif reg.status != "refused" or reg.reason != "hub_unreachable":
+            self.state.pop("bound", None)
         if reg.status == "refused" and reg.reason != "hub_unreachable":
             client.log_once(f"reg-{reg.reason}", "the hub refused the generator: %s", reg.reason)
-        return self.key
+        return self._live_key()
 
     def _cadence(self, now, d=None):
         s = self.exercise
@@ -367,9 +429,11 @@ class Connector:
             self.fails += 1
             return RETRY_S[min(self.fails - 1, len(RETRY_S) - 1)]
         self.fails = 0
+        deadline = now + self._cadence(now, d) - BUDGET_MARGIN_S
         self._good_read(now, d, app)
-        self._optional(now, app)
-        return self._cadence(now, d)
+        self._optional(now, app, deadline)
+        # The next details read is due one cadence after this one started, however long the pass took.
+        return max(1.0, self._cadence(now, d) - (self.clock() - now))
 
     # -- a valid read ------------------------------------------------------------------------------
 
@@ -401,12 +465,14 @@ class Connector:
                 except ValueError as exc:  # a value the contract refuses must not stop the signals
                     client.log_once("bad-values", "readings not reported: %s", exc)
             self._send_signals(wanted)
+        self._flush_events()
         self.prev_read = (now, d.status)
         self.last_details = d
 
     def _send_signals(self, wanted):
         """Send what differs from what the hub last took; re-assert active ones."""
-        if not self.key:
+        key = self._live_key()
+        if not key:
             return
         accepted = self.state["accepted"]
         for code, sig in sorted(wanted.items()):
@@ -415,8 +481,32 @@ class Connector:
                 continue  # the hub already has it cleared
             # Active: re-asserted every pass (the hub dedupes). Clear: sent until the hub takes it, and
             # once for a code we hold no record of (after a state loss the hub may still show it).
-            if ap.signal(self.key, sig):
+            if ap.signal(key, sig):
                 accepted[code] = {"active": bool(sig.active), "severity": sig.severity}
+
+    def _event(self, kind, observed_at, **data):
+        """Queue an appliance event; it is kept (state.json) and retried every pass until the hub takes it."""
+        q = self.state["events"]
+        q.append({"kind": kind, "at": observed_at, "data": data})
+        if len(q) > MAX_EVENTS:
+            dropped = q.pop(0)
+            log.warning("event dropped: too many unsent (%s)", dropped["kind"])
+        self._flush_events()
+
+    def _flush_events(self):
+        key = self._live_key()
+        if not key:
+            return
+        keep = []
+        for e in self.state["events"]:
+            try:
+                ok = ap.event(key, e["kind"], observed_at=e["at"], **e["data"])
+            except ValueError as exc:  # malformed: never accepted, so don't retry it forever
+                client.log_once(f"bad-event-{e['kind']}", "event not sent: %s", exc)
+                continue
+            if not ok:
+                keep.append(e)
+        self.state["events"] = keep
 
     def _track_run(self, now, d, ex, key):
         """Non-exercise engine runs: events always, notes when the settings allow (plan §3.4)."""
@@ -442,11 +532,11 @@ class Connector:
             return  # unknown: the run may still be going
         start, end = run["start"], now
         minutes = round((end - start) / 60, 1)
-        if key:
-            ap.event(key, "engine_stopped", observed_at=end, started_at=start, minutes=minutes,
-                     start_seen=not run.get("inherited"))
-            ap.event(key, "run_recorded", observed_at=end, started_at=start, ended_at=end, minutes=minutes,
-                     run_kind="exercise_window" if run.get("quiet") else "run", start_seen=not run.get("inherited"))
+        self._event("engine_stopped", end, started_at=start, minutes=minutes, start_seen=not run.get("inherited"))
+        self._event("run_recorded", end, started_at=start, ended_at=end, minutes=minutes,
+                    run_kind="exercise_window" if run.get("quiet") else "run", start_seen=not run.get("inherited"))
+        # The run is over: a start note still queued (the phone was down) would now be stale news.
+        self.outbox.drop(f"engine_start:{int(start)}")
         if not run.get("quiet") and not run.get("inherited") and \
                 (run.get("noted") or end - start >= NOTE_RUN_AFTER_S):
             title, body = words.note_stopped(start, end, tz, now, back_to_ready=st == 1)
@@ -457,9 +547,8 @@ class Connector:
     def _exercise_changed(self, now, o, old, d, key):
         if o["result"] == "pending":
             return
-        if key:
-            ap.event(key, "exercise_completed", observed_at=now, due_at=o["due"], result=o["result"],
-                     started_at=o.get("started_at"), minutes=o.get("minutes"), ok_late=bool(o.get("ok_late")))
+        self._event("exercise_completed", now, due_at=o["due"], result=o["result"],
+                    started_at=o.get("started_at"), minutes=o.get("minutes"), ok_late=bool(o.get("ok_late")))
         if o["result"] != "ok" or o.get("started_at") is None or o.get("minutes") is None:
             return
         if o.get("ok_late") and now - o["due"] > 24 * 3600:
@@ -485,14 +574,14 @@ class Connector:
         self.ml.enabled.discard(name)
         client.log_once(f"off-{name}-{why}", "Mobile Link refused %s (%s); off for a day", name, why)
 
-    def _budget_ok(self, started):
-        return self.clock() - started < DETAILS_S - BUDGET_MARGIN_S
+    def _budget_ok(self, deadline):
+        """Optional reads may only start while they can't delay the next details read (``deadline``)."""
+        return self.clock() < deadline
 
-    def _optional(self, now, app):
+    def _optional(self, now, app, deadline):
         due = self.state["due"]
-        started = self.clock()
         ex = self.exercise
-        if now >= due.get("schedule", 0) and self._route_on("schedule", now):
+        if now >= due.get("schedule", 0) and self._budget_ok(deadline) and self._route_on("schedule", now):
             ok, raw = self._call("schedule", lambda: self.api.schedule(app["id"]), now)
             if ok:
                 due["schedule"] = now + SCHEDULE_S
@@ -503,43 +592,55 @@ class Connector:
             elif raw.startswith("refused"):
                 self._disable("schedule", now, raw)
                 due["schedule"] = now + DISABLE_S
-            else:
+            elif raw != "rate":
                 due["schedule"] = now + 600
-        if not self._budget_ok(started) or now < due.get("history", 0) or not self._route_on("history", now):
+            # A schedule read just now can open the one-minute exercise window: re-budget against it.
+            deadline = min(deadline, now + self._cadence(now, self.last_details) - BUDGET_MARGIN_S)
+        if not self._budget_ok(deadline) or now < due.get("history", 0) or not self._route_on("history", now):
             return
-        back_to, entries = None, []
+        back_to, entries, cut = None, [], False
         target = min([o["due"] - 15 * 60 for o in ex.s["occ"].values() if o.get("result") == "pending"]
                      + [float(self.state.get("hist_cursor") or now - 7 * 86400)])
         for page in range(1, HISTORY_PAGES + 1):
-            if not self._budget_ok(started):
+            if not self._budget_ok(deadline):
+                cut = True
                 break
             ok, raw = self._call("history", lambda p=page: self.api.history(app["id"], p, HISTORY_PAGE), now)
             if not ok:
                 if raw.startswith("refused"):
                     self._disable("history", now, raw)
-                back_to = None
+                cut = raw == "rate"
                 break
-            got = client.parse_history(raw)
-            entries.extend(got)
-            items = raw if isinstance(raw, list) else (
-                (raw.get("items") or raw.get("results") or raw.get("data") or []) if isinstance(raw, dict) else [])
-            if len(items) < HISTORY_PAGE:
-                back_to = 0.0
+            got = client.parse_history_page(raw)
+            if got is None:
+                # A 204, an unknown envelope or a malformed item: a failed page, never an empty (complete) one.
+                client.log_once("bad-history", "a status history page couldn't be read; coverage not advanced")
                 break
-            oldest = min((e.at for e in got), default=None)
+            entries.extend(got.entries)
+            if got.count < HISTORY_PAGE:
+                back_to = 0.0  # a short page is the last one: the read is complete
+                break
+            oldest = min((e.at for e in got.entries), default=None)
             if oldest is not None and oldest <= target:
                 back_to = oldest
                 break
-        due["history"] = now + HISTORY_S
-        ex.on_history(entries, back_to, now)
+        if cut and not entries:
+            due["history"] = now + 300  # out of time (or cooling down): try again soon, not in an hour
+        else:
+            due["history"] = now + HISTORY_S
+        read_at = self.clock()
+        ex.on_history(entries, back_to, min(now, read_at))
         if entries:
             self.state["hist_cursor"] = max(e.at for e in entries)
         for o, old in ex.step(now):
-            self._exercise_changed(now, o, old, self.last_details, self.key)
+            self._exercise_changed(now, o, old, self.last_details, self._live_key())
+        self._flush_events()
 
     # -- notes and state ---------------------------------------------------------------------------
 
     def _step_notes(self, now):
+        if not self._live_key():
+            return  # nothing leaves before the generator is bound to the current account
         s = self.settings
         self.outbox.flush(now, epoch=self.state.get("epoch"), first_good=self.state.get("first_good_read_at"),
                           enabled=lambda name: bool(s.get(name)))

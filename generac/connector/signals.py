@@ -96,14 +96,32 @@ class Monitor:
                 run["last_end"] = now
                 run["running_since"] = None
 
-        # fault / switched_off: urgent, 2 consecutive reads.
+        # fault / switched_off: urgent, 2 consecutive reads. Only affirmative evidence clears them: a
+        # connected read showing Ready, or the engine running (outage or exercise). Offline, unknown or
+        # any other status keeps an active one exactly as last raised (its wording was the last state
+        # Mobile Link showed, so it stays true as "last known").
+        affirmative = d.is_connected is True and (st == 1 or engine_running(st))
         for code, value, text, guest, how in (
                 ("fault", 5, words.fault_text(d.alarm_label), words.GUEST_REPAIR, words.HOWTO_FAULT),
                 ("switched_off", 8, words.SWITCHED_OFF, words.GUEST_OFF, words.HOWTO_AUTO)):
-            if st is None:
+            bad = st == value
+            if not bad and not affirmative:
+                c = self._code(code)
+                c["good"] = 0  # good reads must be consecutive: an offline read in between restarts the count
+                if c["active"] and c.get("last"):
+                    out[code] = ap.Signal.from_dict(c["last"])
                 continue
-            active = self._debounce(code, st == value, st != value)
-            out[code] = make(code, URGENT, text, guest, how) if active else clear(code)
+            active = self._debounce(code, bad, affirmative)
+            if active:
+                c = self._code(code)
+                if bad or not c.get("last"):
+                    c["last"] = make(code, URGENT, text, guest, how).to_dict()
+                out[code] = ap.Signal.from_dict(c["last"])
+            elif bad:
+                continue  # one bad read decides nothing yet: no raise, and no clear for a problem that's there
+            else:
+                self._code(code).pop("last", None)
+                out[code] = clear(code)
 
         # warning: status 4 or the warning flag; clears only when both are known clear.
         bad = st == 4 or d.show_warning is True

@@ -119,3 +119,69 @@ class WordTests(unittest.TestCase):
             if name.startswith("HOWTO_"):
                 title, steps = value
                 self.assertTrue(title and steps, name)
+
+
+class SettingsCopyPinTests(unittest.TestCase):
+    """The approved settings copy (ux-copy.md §D), word for word, in its approved order."""
+
+    D = {
+        "email": ("Mobile Link email",
+                  "The email you sign in to the Mobile Link app with. The hub signs in to Mobile Link over the "
+                  "internet and only reads the generator's status: it can't start, stop or change it."),
+        "password": ("Mobile Link password",
+                     "Kept encrypted on the hub and never shown again. The hub uses it to sign in again by itself "
+                     "about every 3 months. After saving, the generator appears in Settings → Connectors within a "
+                     "few minutes. If sign-in fails, you get a phone notification saying why."),
+        "low_battery_v": ("Starting battery low below",
+                          "Checked only while the generator is on standby. A healthy battery reads about "
+                          "12.6–12.8 V at rest, higher while charging after a run."),
+        "not_heard_h": ("Alert if it hasn't checked in for", "It normally checks in once a day."),
+        "confirm_exercise": ("Confirm each exercise",
+                             "Sends a quiet phone notification a few minutes after each exercise that finishes "
+                             "normally. Problems are always sent, whatever this says. Needs Settings → Phone "
+                             "notifications."),
+        "confirm_power_out": ("Notify when the generator starts",
+                              "Sends a quiet phone notification when the generator starts outside its exercise "
+                              "time. Mobile Link doesn't say whether the power is out, so the notification "
+                              "doesn't either."),
+        "confirm_power_back": ("Notify when the generator stops after running",
+                               "Sends a quiet phone notification when the generator stops after running outside "
+                               "its exercise time, saying how long it ran. Problems are always sent, whatever "
+                               "this says."),
+        "exercise_mode": ("If Mobile Link has no exercise schedule",
+                          "The hub uses Mobile Link's exercise schedule whenever it can read it. If it can't, the "
+                          "hub can use the day and time below, once you've checked them on the generator's "
+                          "controller, or not check exercises."),
+        "exercise_schedule": ("Exercise day and time",
+                              "Only used when Mobile Link has no schedule. Enter it as the generator's controller "
+                              "shows it, in lodge time, e.g. \"Sun 12:04 PM\"."),
+        "vendor": ("Data source",
+                   "Mobile Link for the real generator. Sample data shows a made-up generator, for trying the hub "
+                   "without one; don't use it at the lodge."),
+    }
+
+    def test_labels_and_help_are_the_approved_copy_in_order(self):
+        got = {s.key: (s.label, s.help) for s in contract.SETTINGS}
+        self.assertEqual(got, self.D)
+        self.assertEqual([s.key for s in contract.SETTINGS], list(self.D))
+
+    def test_choices(self):
+        by = {s.key: s for s in contract.SETTINGS}
+        self.assertEqual(tuple(by["exercise_mode"].choices),
+                         (("unavailable", "Don't check exercises"), ("configured", "Use the day and time below")))
+        self.assertEqual(by["exercise_mode"].default, "unavailable")
+        self.assertEqual(tuple(by["vendor"].choices),
+                         (("mobilelink", "Mobile Link"), ("sample", "Sample data (not a real generator)")))
+        self.assertEqual(by["exercise_schedule"].placeholder, "Sun 12:04 PM")
+
+    def test_no_promise_to_retry_an_unchanged_password(self):
+        for s in _strings(words) + _strings(contract) + _rendered():
+            self.assertNotIn("saving the password again", s.lower())
+            self.assertNotRegex(s.lower(), r"(save|saving|re-?save)\w* (it|the password) again")
+
+    def test_settings_help_promises_no_outage_alerts(self):
+        for s in contract.SETTINGS:
+            for text in (s.label, s.help):
+                self.assertNotIn("Power is out", text)
+                self.assertNotIn("Power back on", text)
+                self.assertNotRegex(text.lower(), r"\b(outage|utility)\b")

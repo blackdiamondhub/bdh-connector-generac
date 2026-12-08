@@ -27,6 +27,7 @@ from __future__ import annotations
 import base64
 import email.utils
 import hashlib
+import http.cookiejar
 import json
 import logging
 import math
@@ -99,7 +100,14 @@ class MfaRequired(GeneracError):
 
 
 class Blocked(GeneracError):
-    """Auth0 is refusing sign-ins for now (rate limit, lock, too many attempts)."""
+    """Auth0 is refusing sign-ins for now (rate limit, lock, too many attempts).
+
+    ``retry_after`` is Auth0's ``Retry-After`` in seconds when it sent one (a 429), else None.
+    """
+
+    def __init__(self, status=None, detail="", retry_after=None):
+        self.retry_after = retry_after
+        super().__init__(status, detail)
 
 
 class InvalidGrant(GeneracError):
@@ -120,6 +128,14 @@ class NotAuthorized(GeneracError):
 
 class EndpointRefused(GeneracError):
     """403 or 404 on a route: that endpoint is turned off for a while."""
+
+
+class RouteRefused(EndpointRefused):
+    """A 401 on an optional route (history, schedule) with the token the core reads use.
+
+    The account may simply not be allowed that route (a free plan, say): the route is turned
+    off for a while; the session is neither refreshed nor signed in again because of it.
+    """
 
 
 class Unavailable(GeneracError):
@@ -238,6 +254,8 @@ class MobileLinkTransport:
         self.enabled = set(OPTIONAL)
         self.timeout = timeout
         self.session = _session(lambda req: check_mobilelink(req, self.enabled), deliver)
+        # The API is bearer-only: a cookie it sets (a load balancer's, say) is never stored or sent back.
+        self.session.cookies.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
 
     def get(self, path, params=None, headers=None):
         if not path.startswith("/api/"):
@@ -275,7 +293,7 @@ class MobileLinkApi:
         self.transport = transport
         self.tokens = tokens
 
-    def _get(self, path, params=None):
+    def _get(self, path, params=None, optional=False):
         for attempt in (0, 1):
             token = self.tokens.access_token()
             resp = self.transport.get(path, params, {"Authorization": f"Bearer {token}",
@@ -285,6 +303,10 @@ class MobileLinkApi:
             if 300 <= status < 400:
                 raise UnexpectedRedirect(status)
             if status == 401:
+                if optional:
+                    # The token is the one the core reads use; a 401 here is this route refusing the
+                    # account, not the session ending. No refresh, no sign-in: the caller turns it off.
+                    raise RouteRefused(status, "optional route")
                 if attempt == 0:
                     self.tokens.unauthorized(token)
                     continue
@@ -315,10 +337,10 @@ class MobileLinkApi:
 
     def history(self, apparatus_id, page=1, size=20):
         return self._get(f"/api/v1/Apparatus/statusHistory/{int(apparatus_id)}",
-                         {"pageNumber": str(int(page)), "pageSize": str(int(size))})
+                         {"pageNumber": str(int(page)), "pageSize": str(int(size))}, optional=True)
 
     def schedule(self, apparatus_id):
-        return self._get(f"/api/v1/Apparatus/exercise/{int(apparatus_id)}")
+        return self._get(f"/api/v1/Apparatus/exercise/{int(apparatus_id)}", optional=True)
 
 
 # -- DPoP and PKCE --------------------------------------------------------------------------------
@@ -386,7 +408,34 @@ AUTH_STEPS = {
 }
 AUTH_HEADERS = frozenset({"user-agent", "accept", "content-type", "origin", "referer", "dpop",
                           "content-length", "accept-language"})
+#: Auth0 Universal Login's own cookies (transaction, device, MFA remember, and the Cloudflare pair in
+#: front of it). The jar stores only these, only host-only on AUTH_HOST, and they go back only on the
+#: form steps; the token exchange and refresh carry none.
+AUTH_COOKIES = frozenset({"auth0", "auth0_compat", "did", "did_compat", "auth0-mf", "auth0-mf_compat",
+                          "__cf_bm", "_cfuvid"})
+COOKIE_STEPS = frozenset({"identifier", "password", "resume"})
 _MIN_SECRET = 6
+
+
+class _AuthCookiePolicy(http.cookiejar.DefaultCookiePolicy):
+    """Stores only :data:`AUTH_COOKIES` set by AUTH_HOST for itself (never a parent-domain cookie)."""
+
+    def __init__(self):
+        super().__init__(allowed_domains=[AUTH_HOST])
+
+    def set_ok(self, cookie, request):
+        return (cookie.name in AUTH_COOKIES and cookie.domain == AUTH_HOST and not cookie.domain_specified
+                and super().set_ok(cookie, request))
+
+
+def _cookie_pairs(header):
+    out = []
+    for part in header.split(";"):
+        name, sep, value = part.strip().partition("=")
+        if not sep or not name:
+            raise ForbiddenRequest(detail="cookie")
+        out.append((name, value))
+    return out
 
 
 class AuthTransport:
@@ -406,6 +455,18 @@ class AuthTransport:
         if self.session is not None:
             self.session.close()
         self.session = _session(self.check, self.deliver)
+        self.session.cookies.set_policy(_AuthCookiePolicy())
+
+    def drop_cookies(self):
+        self.session.cookies.clear()
+
+    def _check_cookies(self, step, header):
+        if step not in COOKIE_STEPS:
+            raise ForbiddenRequest(detail="cookie step")
+        jar = {(c.name, c.value) for c in self.session.cookies if c.domain == AUTH_HOST}
+        for name, value in _cookie_pairs(header):
+            if name not in AUTH_COOKIES or (name, value) not in jar:
+                raise ForbiddenRequest(detail="cookie")
 
     def guard(self, secret, step):
         if secret and len(secret) >= _MIN_SECRET:
@@ -424,8 +485,10 @@ class AuthTransport:
         step = self.expect
         if step is None or (request.method, parts.path) != AUTH_STEPS[step]:
             raise ForbiddenRequest(detail="step")
-        for name in request.headers:
-            if name.lower() not in AUTH_HEADERS:
+        for name, value in request.headers.items():
+            if name.lower() == "cookie":
+                self._check_cookies(step, value)
+            elif name.lower() not in AUTH_HEADERS:
                 raise ForbiddenRequest(detail="header")
         body = _body_text(request.body)
         where = " ".join((request.url or "", body, " ".join(str(v) for v in request.headers.values())))
@@ -463,9 +526,17 @@ def _location(resp, step):
     if resp.status_code not in (302, 303):
         return None
     loc = resp.headers.get("Location", "")
-    if loc.startswith(CALLBACK_PREFIX):
-        parts = urllib.parse.urlsplit(loc)
-        return ("callback", dict(urllib.parse.parse_qsl(parts.query)))
+    if "://" in loc and not loc.lower().startswith("https://"):
+        # Only the app's own callback, exactly: scheme, host and path, a code and a state, nothing else.
+        try:
+            parts = urllib.parse.urlsplit(loc)
+            query = urllib.parse.parse_qsl(parts.query, strict_parsing=True)
+        except ValueError:
+            raise UnexpectedAuthFlow(resp.status_code, f"{step} callback") from None
+        base = urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+        if base != REDIRECT_URI or parts.fragment or sorted(k for k, _ in query) != ["code", "state"]:
+            raise UnexpectedAuthFlow(resp.status_code, f"{step} callback")
+        return ("callback", dict(query))
     target = urllib.parse.urlsplit(urllib.parse.urljoin(f"https://{AUTH_HOST}/", loc))
     if not _origin_ok(target, AUTH_HOST):
         raise UnexpectedAuthFlow(resp.status_code, f"{step} redirect origin")
@@ -476,11 +547,15 @@ _CRED_CODES = ("password", "credential", "user", "email")
 _BLOCK_CODES = ("block", "lock", "many-attempts", "many_attempts", "too-many", "suspicious")
 
 
+def _retry_after(resp):
+    return parse_retry_after(resp.headers.get("Retry-After"))
+
+
 def _form_failure(resp, step):
     """Classify a non-redirect answer to a sign-in form. Raises."""
     status = resp.status_code
     if status == 429:
-        raise Blocked(status, "rate limited")
+        raise Blocked(status, "rate limited", _retry_after(resp))
     if status >= 500:
         raise Unavailable(status)
     m = re.search(r'data-error-code="([^"]+)"', resp.text or "")
@@ -558,7 +633,7 @@ def login(transport, email_addr, password, key, now=None):
         target = _location(resp, "authorize")
         if target is None:
             if resp.status_code == 429:
-                raise Blocked(429, "rate limited")
+                raise Blocked(429, "rate limited", _retry_after(resp))
             if resp.status_code >= 500:
                 raise Unavailable(resp.status_code)
             raise UnexpectedAuthFlow(resp.status_code, "authorize")
@@ -593,6 +668,7 @@ def login(transport, email_addr, password, key, now=None):
         # The callback is the app's own URI: never fetched, only read.
         if qs.get("state") != state or not qs.get("code"):
             raise UnexpectedAuthFlow(302, "callback state")
+        transport.drop_cookies()  # the sign-in pages are done; the token exchange carries no cookie
         transport.guard(qs["code"], "token")
         transport.guard(verifier, "token")
         resp, payload, nonce = _token_post(transport, key, {
@@ -600,7 +676,7 @@ def login(transport, email_addr, password, key, now=None):
             "code_verifier": verifier, "redirect_uri": REDIRECT_URI}, now)
         if resp.status_code != 200:
             if resp.status_code == 429:
-                raise Blocked(429, "rate limited")
+                raise Blocked(429, "rate limited", _retry_after(resp))
             if resp.status_code >= 500:
                 raise Unavailable(resp.status_code)
             raise UnexpectedAuthFlow(resp.status_code, "code exchange")
@@ -825,22 +901,40 @@ class HistoryEntry:
     message: str | None
 
 
-def parse_history(raw):
-    """History entries, newest first. Entries without a readable time are dropped."""
-    items = raw
-    if isinstance(raw, dict):
-        items = raw.get("items") or raw.get("results") or raw.get("data") or []
+@dataclass(frozen=True)
+class HistoryPage:
+    """One validated ``statusHistory`` page: its entries (newest first) and how many items it held."""
+
+    entries: tuple
+    count: int
+
+
+def parse_history_page(raw):
+    """A :class:`HistoryPage` from ``{"statusHistory": [{type, message, eventOccurred}, ...]}``, else None.
+
+    That envelope is the only one the web app reads (``resp.data.statusHistory``). Anything else -
+    no envelope, another key, a non-list, an item that isn't an object or has no readable time - is
+    None: the caller must treat it as a failed page, never as an empty (complete) one.
+    """
+    if not isinstance(raw, dict) or not isinstance(raw.get("statusHistory"), list):
+        return None
     out = []
-    for item in items if isinstance(items, list) else ():
+    for item in raw["statusHistory"]:
         if not isinstance(item, dict):
-            continue
+            return None
         at = parse_time(item.get("eventOccurred"))
         if at is None:
-            continue
+            return None
         status = _int(item.get("type"))
         out.append(HistoryEntry(at, status if status is not None and 0 <= status <= 8 else None,
                                 _text(item.get("message"))))
-    return sorted(out, key=lambda e: e.at, reverse=True)
+    return HistoryPage(tuple(sorted(out, key=lambda e: e.at, reverse=True)), len(raw["statusHistory"]))
+
+
+def parse_history(raw):
+    """History entries, newest first; [] for a page that isn't a valid ``statusHistory`` page."""
+    page = parse_history_page(raw)
+    return list(page.entries) if page is not None else []
 
 
 @dataclass(frozen=True)

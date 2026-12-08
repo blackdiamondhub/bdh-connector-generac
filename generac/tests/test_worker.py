@@ -6,6 +6,7 @@ import unittest
 from unittest import mock
 
 from bdh_sdk import appliances as ap
+from bdh_sdk.testing.appliances import FakeHubError
 
 from generac.connector import worker
 
@@ -194,6 +195,124 @@ class RestartTests(Rig):
         codes = [s["active"] for s in self.signals("fault")]
         first = codes.index(True)
         self.assertNotIn(False, codes[first:])  # never cleared between the raise and the re-assert
+
+
+class EventQueueTests(Rig):
+    """Finding 8: events the hub hasn't taken are kept and retried; stale start notes are dropped."""
+
+    start = ts(2026, 12, 9, 12)
+
+    def test_events_survive_a_hub_outage_and_a_restart_and_arrive_once(self):
+        self.connect()
+        t0 = self.clock.t + 60
+        self.cloud.at(t0, apparatusStatus=2)
+        self.cloud.at(t0 + 1800, apparatusStatus=1)
+        self.run_for(1200)
+        self.hub.unreachable = True
+        self.run_for(1800)
+        self.assertEqual(self.events("engine_stopped"), [])
+        kinds = [e["kind"] for e in self.conn.state["events"]]
+        self.assertEqual(kinds, ["engine_stopped", "run_recorded"])
+        self.conn.save()
+        self.restart()
+        self.run_for(600)
+        self.assertEqual([e["kind"] for e in self.conn.state["events"]], kinds)
+        self.hub.unreachable = False
+        self.run_for(1800)
+        self.assertEqual(len(self.events("engine_stopped")), 1)
+        self.assertEqual(len(self.events("run_recorded")), 1)
+        self.assertEqual(self.conn.state["events"], [])
+        self.restart()
+        self.run_for(1800)
+        self.assertEqual(len(self.events("engine_stopped")), 1)
+
+    def test_an_event_the_hub_refuses_while_bound_is_kept_and_sent_later(self):
+        # The hub takes reports and registrations but refuses events: the key stays live, so the
+        # flush runs and gets False for every event. Those events must stay queued, not vanish.
+        self.connect()
+        real, down = self.hub.event, [True]
+
+        def flaky(app_id, payload):
+            if down[0]:
+                raise FakeHubError("unavailable", "busy")
+            return real(app_id, payload)
+        self.hub.event = flaky
+        t0 = self.clock.t + 60
+        self.cloud.at(t0, apparatusStatus=2)
+        self.cloud.at(t0 + 1800, apparatusStatus=1)
+        self.run_for(2400)
+        self.assertTrue(self.conn._live_key())
+        self.assertEqual(self.events("engine_stopped"), [])
+        self.assertIn("engine_stopped", [e["kind"] for e in self.conn.state["events"]])
+        down[0] = False
+        self.run_for(600)
+        self.assertEqual(len(self.events("engine_stopped")), 1)
+        self.assertEqual(len(self.events("run_recorded")), 1)
+        self.assertEqual(self.conn.state["events"], [])
+
+    def test_a_start_note_is_dropped_once_its_run_has_ended(self):
+        self.connect()
+        self.phone.up = False
+        t0 = self.clock.t + 60
+        self.cloud.at(t0, apparatusStatus=2)
+        self.cloud.at(t0 + 1800, apparatusStatus=1)
+        self.run_for(2400)
+        self.phone.up = True
+        self.run_for(3600)
+        self.assertEqual(self.phone.keys("engine_start:"), [])
+        self.assertEqual(len(self.phone.keys("engine_stop:")), 1)
+
+
+class OptionalRouteTests(Rig):
+    """Finding 5: optional routes respect cooldowns, a route refusal isn't a session rejection, budgets hold."""
+
+    start = ts(2026, 12, 9, 12)
+
+    def test_a_schedule_only_401_disables_the_route_without_signing_in_again(self):
+        self.cloud.schedule_status = 401
+        self.connect()
+        self.run_for(6 * 3600)
+        self.assertEqual(self.cloud.calls.count("authorize"), 1)
+        self.assertEqual(self.cloud.calls.count("schedule"), 1)
+        self.assertIn("schedule", self.conn.state["disabled"])
+        self.assertGreater(self.cloud.calls.count("details"), 50)  # the core session carried on
+
+    def test_a_429_on_an_optional_route_stops_every_request(self):
+        self.cloud.fail["schedule"] = 429
+        self.cloud.retry_after = 1800
+        self.run_for(1)
+        self.hub.connect("100001")
+        at = self.clock.t
+        n = len(self.cloud.calls)
+        self.assertEqual(self.cloud.calls[-1], "schedule")
+        self.run_for(1790)
+        self.assertEqual(len(self.cloud.calls), n, self.cloud.calls[n:])
+        self.run_for(600)
+        self.assertGreater(len(self.cloud.calls), n)
+        self.assertGreaterEqual(self.clock.t - at, 1800)
+
+    def test_optional_work_never_delays_the_one_minute_exercise_reads(self):
+        # Start inside the one-minute window with a week of history still to read (50 pages): the first
+        # history read lands in the window and must stop when the next details read is due.
+        self.clock.t = SUNDAY - 5 * 60 + 10
+        self.conn = self.make()
+        for i in range(1008):
+            self.cloud.add_history(SUNDAY - 7 * 86400 + i * 600, 1, "Ready to run")
+        self.cloud.latency = 20
+        times = []
+        real = self.cloud.current
+
+        def spy():
+            times.append(self.clock.t)
+            return real()
+        self.cloud.current = spy
+        self.connect()
+        self.run_for(60 * 60)
+        hot = [t for t in times if SUNDAY - 5 * 60 <= t <= SUNDAY + 20 * 60]  # the 1-min window opens at D-5
+        gaps = [b - a for a, b in zip(hot, hot[1:])]
+        self.assertTrue(gaps)
+        self.assertLessEqual(max(gaps), 80, gaps)
+        self.assertGreater(self.cloud.calls.count("history"), 0)
 
 
 if __name__ == "__main__":
