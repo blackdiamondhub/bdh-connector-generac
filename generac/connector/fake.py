@@ -42,6 +42,7 @@ class _Raw:
     """Just enough of a urllib3 response for requests to store ``Set-Cookie`` in the session's jar."""
 
     def __init__(self, cookies):
+        self.cookies = tuple(cookies)
         text = "".join(f"Set-Cookie: {c}\r\n" for c in cookies) + "\r\n"
         self._original_response = type("Orig", (), {"msg": http.client.parse_headers(io.BytesIO(text.encode()))})()
 
@@ -62,6 +63,13 @@ def _resp(request, status, body=None, headers=None, cookies=()):
     else:
         r._content = body.encode() if isinstance(body, str) else body
     return r
+
+
+def _add_cookies(resp, cookies):
+    """Add ``Set-Cookie`` lines to a fake answer, keeping any the step set itself (by name)."""
+    own = getattr(resp.raw, "cookies", ())
+    names = {c.split("=", 1)[0] for c in own}
+    resp.raw = _Raw(own + tuple(c for c in cookies if c.split("=", 1)[0] not in names))
 
 
 def _iso(ts):
@@ -97,14 +105,24 @@ class FakeCloud:
         self.history_status = 200
         self.history_shape = None  # f(entries) -> the body to send instead of {"statusHistory": entries}
         self.latency = 0.0  # seconds each Mobile Link request takes on the fake clock (needs Clock.advance)
+        # Vendor behaviour seen live (2026-12-09): Auth0 sets its device cookies (did, did_compat) on
+        # every answer, the token endpoint's use_dpop_nonce 400 included, and hands out a new DPoP
+        # nonce with each token; a load balancer in front of an API may set its own cookie.
+        self.device_cookies = True
+        self.rotate_nonce = True
+        self.ml_cookies = True
         # State.
         self.calls = []
         self.cookies_seen = []  # (step, Cookie header) for each Auth0 request after authorize
+        self.ml_cookies_seen = []  # Cookie header of each Mobile Link request
+        self.nonce_challenges = 0  # use_dpop_nonce answers sent
+        self.nonces_issued = 0
         self.refresh_tokens = set()
         self.access_tokens = {}
         self.codes = {}
         self.states = {}
         self._n = 0
+        self._dev = 0
 
     # -- the generator ---------------------------------------------------------------------------
 
@@ -192,8 +210,16 @@ class FakeCloud:
         raise AssertionError(f"unexpected host {parts.hostname}")
 
     def _mobilelink(self, request, parts):
+        r = self._mobilelink_answer(request, parts)
+        if self.ml_cookies:
+            _add_cookies(r, (f"ARRAffinity=lb-{self._n}; Path=/; HttpOnly; Secure",
+                             f"ARRAffinitySameSite=lb-{self._n}; Path=/; HttpOnly; Secure; SameSite=None"))
+        return r
+
+    def _mobilelink_answer(self, request, parts):
         route = client.check_mobilelink(request, client.OPTIONAL)
         self.calls.append(route)
+        self.ml_cookies_seen.append(request.headers.get("Cookie"))
         if self.latency and hasattr(self.clock, "advance"):
             self.clock.advance(self.latency)
         failed = self._fail(route, request)
@@ -225,6 +251,14 @@ class FakeCloud:
         return _resp(request, 200, {"statusHistory": entries[(page - 1) * size:page * size]})
 
     def _auth(self, request, parts):
+        r = self._auth_answer(request, parts)
+        if self.device_cookies:
+            self._dev += 1
+            _add_cookies(r, (f"did=dev-{self._dev}; Path=/; Secure; HttpOnly; SameSite=None",
+                             f"did_compat=dev-{self._dev}; Path=/; Secure; HttpOnly"))
+        return r
+
+    def _auth_answer(self, request, parts):
         step = next(k for k, v in client.AUTH_STEPS.items() if v == (request.method, parts.path))
         self.calls.append(step)
         failed = self._fail(step, request)
@@ -279,7 +313,11 @@ class FakeCloud:
         proof = request.headers.get("DPoP", "")
         claims = json.loads(base64.urlsafe_b64decode(proof.split(".")[1] + "=="))
         if self.dpop_nonce and claims.get("nonce") != self.dpop_nonce:
+            self.nonce_challenges += 1
             return _resp(request, 400, {"error": "use_dpop_nonce"}, {"DPoP-Nonce": self.dpop_nonce})
+        if self.dpop_nonce and self.rotate_nonce:
+            self.nonces_issued += 1
+            self.dpop_nonce = f"fake-nonce-{self.nonces_issued + 1}"
         grant = body.get("grant_type")
         if grant == "authorization_code":
             if self.codes.pop(body.get("code"), None) is None:

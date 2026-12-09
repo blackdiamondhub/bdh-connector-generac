@@ -150,6 +150,65 @@ class Auth0SessionCookieTests(Rig):
         self.assertEqual(self.conn.gate.block["reason"], "unexpected")
 
 
+class TokenStepCookieTests(Rig):
+    """Auth0 sets did/did_compat on every answer, the token endpoint's use_dpop_nonce 400 included.
+
+    The code exchange's nonce retry and every refresh must still go out without a Cookie header
+    (0.1.0b1 sent them back on the retry and its own guard refused it: no live sign-in ever worked).
+    """
+
+    def test_login_and_refresh_succeed_and_no_token_step_carries_a_cookie(self):
+        self.assertTrue(self.cloud.device_cookies and self.cloud.rotate_nonce)  # the vendor's behaviour
+        self.run_for(60)
+        self.assertEqual(self.cloud.calls.count("authorize"), 1)
+        self.assertIn("details", self.cloud.calls)
+        self.assertGreaterEqual(self.cloud.nonce_challenges, 1)  # the retry path ran, after a cookie-setting 400
+        challenges = self.cloud.nonce_challenges
+        # The device cookies were stored and carried on the form steps, so the jar did hold them.
+        forms = [h for step, h in self.cloud.cookies_seen if step != "token"]
+        self.assertTrue(forms and all("did=" in (h or "") for h in forms))
+        self.run_for(4 * H)  # hourly refreshes, each against a rotated nonce
+        self.assertEqual(self.cloud.calls.count("authorize"), 1, "a refresh failed and forced a new sign-in")
+        self.assertGreater(self.cloud.nonce_challenges, challenges)
+        tokens = [h for step, h in self.cloud.cookies_seen if step == "token"]
+        self.assertGreaterEqual(len(tokens), 2 * 4)
+        self.assertEqual(set(tokens), {None})
+        before = self.cloud.calls.count("details")
+        self.run_for(H)
+        self.assertGreater(self.cloud.calls.count("details"), before)
+
+    def test_refresh_alone_never_sends_a_cookie_even_with_one_left_in_the_jar(self):
+        from generac.connector import client
+
+        self.run_for(60)
+        t = self.conn.gate.transport
+        # A cookie Auth0 set on an earlier answer is still in the jar when a refresh starts.
+        t.session.cookies.set("did", "left-over", domain=client.AUTH_HOST, path="/")
+        rt = next(iter(self.cloud.refresh_tokens))
+        tokens = client.refresh(t, rt, self.conn.gate.key, now=self.clock())
+        self.assertTrue(tokens.access_token)
+        self.assertEqual({h for step, h in self.cloud.cookies_seen if step == "token"}, {None})
+
+    def test_mobile_link_cookies_are_never_stored_or_sent(self):
+        self.assertTrue(self.cloud.ml_cookies)
+        self.run_for(3 * H)
+        self.assertGreater(len(self.cloud.ml_cookies_seen), 10)
+        self.assertEqual(set(self.cloud.ml_cookies_seen), {None})
+
+    def test_a_failed_sign_in_logs_the_class_status_and_detail_word(self):
+        from unittest import mock
+
+        from generac.connector import client
+
+        with mock.patch.object(client, "AUTH_HEADERS", client.AUTH_HEADERS - {"dpop"}), \
+                self.assertLogs("generac.connector.session", level=logging.WARNING) as cm:
+            self.run_for(60)
+        line = next(m for m in cm.output if "sign-in failed" in m)
+        self.assertIn("ForbiddenRequest header", line)
+        for secret in (self.cloud.password, self.cloud.email):
+            self.assertNotIn(secret, "\n".join(cm.output))
+
+
 class Auth0RetryAfterTests(Rig):
     """Finding 5: Auth0's Retry-After is honoured across steps and restarts."""
 
