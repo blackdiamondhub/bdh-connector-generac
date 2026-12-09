@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.1.0b3
+
+Fix: the exercise time from Mobile Link was read as UTC.
+
+- Mobile Link's schedule field `timeUtc` is wall time on the generator's controller
+  (site time), not UTC. Sun Peaks reads `12:02` and exercises at 19:02 UTC (12:02 PM MST);
+  0.1.0b2 expected 12:02 UTC (5:02 AM at the lodge), so it would have shown the wrong
+  next exercise and reported a missed exercise every Sunday. Each occurrence is now placed
+  on its site-local date with zoneinfo, so daylight saving keeps the same wall time.
+- The sample generator exercises at 12:02 PM site time, like a real controller.
+- Examples in the exercise day and time setting now say Sun 12:02 PM.
+- Upgrade: exercise checks that 0.1.0b2 placed at the wrong time (and their unsent exercise
+  notes and events, and run notes for a run in the real exercise window) are retired once,
+  marked by a ledger version. Nothing else in the saved state changes, and 0.1.0b2 still
+  reads the file after a rollback (its new wrong-time entries are retired on the next upgrade).
+- Daylight saving: an exercise time that doesn't exist (clocks go forward) gets no verdict
+  and is logged once; one that happens twice (clocks go back) is one check, watched at both
+  times, and is only a miss when both were watched.
+- Exercise verdicts wait until the hub's time zone is set and known (a site set to UTC
+  counts). Until then nothing is decided and exercise alerts stay as they are.
+
 ## 0.1.0b2
 
 Fix: the live Mobile Link sign-in never completed.

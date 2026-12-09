@@ -17,7 +17,8 @@ def ts(y, mo, d, h=0, mi=0, s=0):
     return dt.datetime(y, mo, d, h, mi, s, tzinfo=UTC).timestamp()
 
 
-# Sunday 2026-12-13 19:04 UTC: the sample schedule's exercise (fixtures/exercise_schedule.json).
+# Sunday 2026-12-13 19:04 UTC: the fixture schedule's exercise (fixtures/exercise_schedule.json). The
+# vendor's time is the controller's wall clock, and the rig's site zone is UTC, so it lands at 19:04 UTC.
 SUNDAY = ts(2026, 12, 13, 19, 4)
 
 

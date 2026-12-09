@@ -42,14 +42,25 @@ later control, with its own plan).
 - `isConnected`, `showWarning`, `hasMaintenanceAlert`, `alarmEcodeLabel`
   (the warning or fault name).
 - Schedule: `scheduleIsSet`, `interval` (0 weekly, 1 bi-weekly, 2 monthly),
-  `day` (0–6 Sunday–Saturday for weekly), `timeUtc` (`HH:mm[:ss]`).
+  `day` (0–6 Sunday–Saturday for weekly), `timeUtc` (`HH:mm[:ss]`). **Despite its
+  name, `timeUtc` is wall time on the generator's controller (site time), not UTC**
+  (verified live 2026-12-09: the Sun Peaks unit reads `12:02`, and its status
+  history shows every exercise since Nov 1 starting 19:01–19:02 UTC, i.e. 12:02 MST).
+  The connector places each occurrence on its site-local date with zoneinfo, so a
+  zone with daylight saving keeps the same wall time all year. What the controller does
+  with a time that doesn't exist (clocks forward) or happens twice (clocks back) is not
+  known: the connector gives the first no verdict and watches both instants of the
+  second. The Mobile Link web
+  app shows it with `moment.utc(...).format("hh:mm A")`, which prints it unchanged.
 - Utility loss: the bundle defines a status map with `RunningUtilityLoss: 400`,
   but no route is known to carry it. Until one does, `utility_lost` is null and
   the connector never claims an outage (**day 1**: look for it).
 
 ## Sun Peaks observations (no identifiers)
 
-- Weekly exercise Sundays 19:04 UTC (12:04 PM MST at Sun Peaks), about 12 min.
+- Weekly exercise Sundays 12:02 PM MST on the controller (`timeUtc` "12:02"), which is
+  19:02 UTC; history shows starts at 19:01–19:02 UTC, about 13 min. (Earlier notes said
+  19:04 UTC: that was Home Assistant's polling, not the start.)
 - Battery: 12.6–12.8 V resting, 13.6–14.7 V on charge after a run, 10.4 V
   once at crank. Hence the 12.2 V default and the "two distinct reports while
   Ready, an hour after a run" rule.

@@ -154,7 +154,7 @@ class SettingsCopyPinTests(unittest.TestCase):
                           "controller, or not check exercises."),
         "exercise_schedule": ("Exercise day and time",
                               "Only used when Mobile Link has no schedule. Enter it as the generator's controller "
-                              "shows it, in lodge time, e.g. \"Sun 12:04 PM\"."),
+                              "shows it, in lodge time, e.g. \"Sun 12:02 PM\"."),
         "vendor": ("Data source",
                    "Mobile Link for the real generator. Sample data shows a made-up generator, for trying the hub "
                    "without one; don't use it at the lodge."),
@@ -172,7 +172,7 @@ class SettingsCopyPinTests(unittest.TestCase):
         self.assertEqual(by["exercise_mode"].default, "unavailable")
         self.assertEqual(tuple(by["vendor"].choices),
                          (("mobilelink", "Mobile Link"), ("sample", "Sample data (not a real generator)")))
-        self.assertEqual(by["exercise_schedule"].placeholder, "Sun 12:04 PM")
+        self.assertEqual(by["exercise_schedule"].placeholder, "Sun 12:02 PM")
 
     def test_no_promise_to_retry_an_unchanged_password(self):
         for s in _strings(words) + _strings(contract) + _rendered():

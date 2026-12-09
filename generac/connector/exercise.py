@@ -1,6 +1,7 @@
 """Weekly exercise checks (plan §4).
 
-Occurrences come from the vendor schedule (UTC) when Mobile Link shares it,
+Occurrences come from the vendor schedule (controller wall time, placed in the
+site zone) when Mobile Link shares it,
 else from the ``exercise_mode`` setting: ``configured`` uses the admin's
 schedule, ``unavailable`` (the default) judges nothing (plan §4.5 b): the
 exercise fields are null, no exercise signal or OK note, runs still recorded.
@@ -8,6 +9,11 @@ exercise fields are null, no exercise signal or OK note, runs still recorded.
 Each occurrence is judged from (H) status history entries and (P) details
 reads, never from "it's Ready now". Everything lives in the persisted state
 dict, so a restart neither forgets an occurrence nor judges one twice.
+
+Daylight saving: a time that doesn't exist that day gets no verdict; one that
+happens twice is one occurrence watched at both instants. Nothing is judged
+until the site zone is known (see :class:`Exercise`), and a ledger from an
+older version is corrected once (:meth:`Exercise.migrate`).
 """
 
 import calendar
@@ -46,6 +52,14 @@ DAYS = ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
 
 
 _DAY_NAMES = ("sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday")
+LEDGER = 2  # ledger format: occurrences placed as site wall time (0.1.0b3); older ones read the vendor time as UTC
+_logged = set()
+
+
+def _once(key, msg, *args):
+    if key not in _logged:
+        _logged.add(key)
+        log.warning(msg, *args)
 _LOCAL = re.compile(r"\s*([A-Za-z]+)\.?,?\s+(\d{1,2})[:.](\d{2})\s*(?:([AaPp])\.?\s*[Mm]\.?)?\s*")
 
 
@@ -54,8 +68,7 @@ class LocalWeekly:
     """The admin's weekly exercise time, in site wall-clock time (as the controller shows it).
 
     Each occurrence is turned into UTC on its own date, so a zone with daylight saving keeps the
-    same wall-clock time all year. A time that doesn't exist on a spring-forward day follows
-    zoneinfo (fold=0: the standard-time offset).
+    same wall-clock time all year. Daylight-saving edges are resolved by :func:`resolve_local`.
     """
 
     day: int  # 0-6, Sunday-Saturday
@@ -66,8 +79,8 @@ class LocalWeekly:
     interval: int = 0
 
     def utc_on(self, d):
-        """Epoch of this time on local date ``d``."""
-        return dt.datetime(d.year, d.month, d.day, self.hour, self.minute, tzinfo=self.tz).timestamp()
+        """Epoch of this time on local date ``d`` (the earlier instant of a repeated hour)."""
+        return resolve_local(d, self.hour, self.minute, self.tz)[0]
 
 
 def parse_local(text):
@@ -102,59 +115,101 @@ def parse_configured(text, tz):
     return None if p is None else LocalWeekly(*p, tz)
 
 
+# The persisted key keeps the vendor's field name; its value is site wall time (see client.Schedule).
 def _sched_doc(s):
-    return None if s is None else {"is_set": s.is_set, "interval": s.interval, "day": s.day, "time_utc": s.time_utc}
+    return None if s is None else {"is_set": s.is_set, "interval": s.interval, "day": s.day, "time_utc": s.wall_time}
 
 
 def _sched(doc):
     return None if not doc else Schedule(doc["is_set"], doc.get("interval"), doc.get("day"), doc.get("time_utc"))
 
 
-def occurrences(s, start, end, anchor=None):
-    """Due times (UTC epoch) of schedule ``s`` in [start, end]."""
+def resolve_local(d, hour, minute, tz):
+    """``(due, alts, gap)``: wall time ``hour:minute`` on local date ``d`` in zone ``tz``, as UTC epochs.
+
+    - Normal: ``(t, [], False)``.
+    - Fall-back fold (the time happens twice): ``(earlier, [later], False)``; one occurrence
+      watched at both instants, because we don't know which one the controller uses.
+    - Spring-forward gap (the time never happens): ``(t, [], True)``, ``t`` being zoneinfo's
+      fold=0 placeholder. We don't know what the controller does then, so it gets no verdict.
+    """
+    a = dt.datetime(d.year, d.month, d.day, hour, minute, tzinfo=tz)
+    t0 = a.timestamp()
+    back = dt.datetime.fromtimestamp(t0, tz)
+    if (back.date(), back.hour, back.minute) != (d, hour, minute):
+        return t0, [], True
+    t1 = a.replace(fold=1).timestamp()
+    if t1 != t0:
+        return min(t0, t1), [max(t0, t1)], False
+    return t0, [], False
+
+
+def occurrence_details(s, start, end, anchor=None, tz=dt.timezone.utc):
+    """Occurrences of schedule ``s`` whose due time is in [start, end]: ``[{"due", "alts", "gap"}]``.
+
+    Both a vendor :class:`Schedule` (wall time on the controller, placed in the site zone ``tz``)
+    and the admin's :class:`LocalWeekly` (its own zone) are site wall time, so both go through
+    :func:`resolve_local` per local date (zoneinfo handles daylight saving per date).
+    """
     if s is None or not s.is_set:
         return []
     if isinstance(s, LocalWeekly):
-        d = dt.datetime.fromtimestamp(start, s.tz).date() - dt.timedelta(days=1)
-        last = dt.datetime.fromtimestamp(end, s.tz).date() + dt.timedelta(days=1)
-        out = []
-        while d <= last:
-            if (d.weekday() + 1) % 7 == s.day and start <= (t := s.utc_on(d)) <= end:
-                out.append(t)
-            d += dt.timedelta(days=1)
-        return out
-    h, m = (int(x) for x in s.time_utc.split(":"))
+        tz, h, m, interval, day = s.tz, s.hour, s.minute, 0, s.day
+    else:
+        h, m = (int(x) for x in s.wall_time.split(":"))
+        interval, day = s.interval, s.day
     out = []
-    day0 = dt.datetime.fromtimestamp(start, dt.timezone.utc).date() - dt.timedelta(days=1)
-    last = dt.datetime.fromtimestamp(end, dt.timezone.utc).date() + dt.timedelta(days=1)
-    d = day0
+    d = dt.datetime.fromtimestamp(start, tz).date() - dt.timedelta(days=1)
+    last = dt.datetime.fromtimestamp(end, tz).date() + dt.timedelta(days=1)
     while d <= last:
-        if s.interval in (0, 1):
-            hit = (d.weekday() + 1) % 7 == s.day
+        if interval in (0, 1):
+            hit = (d.weekday() + 1) % 7 == day
         else:
-            hit = d.day == min(s.day, calendar.monthrange(d.year, d.month)[1])
+            hit = d.day == min(day, calendar.monthrange(d.year, d.month)[1])
         if hit:
-            t = dt.datetime(d.year, d.month, d.day, h, m, tzinfo=dt.timezone.utc).timestamp()
-            if s.interval == 1 and anchor is not None and round((t - anchor) / 86400) % 14:
+            t, alts, gap = resolve_local(d, h, m, tz)
+            if interval == 1 and anchor is not None and round((t - anchor) / 86400) % 14:
                 t = None
             if t is not None and start <= t <= end:
-                out.append(t)
+                out.append({"due": t, "alts": alts, "gap": gap})
         d += dt.timedelta(days=1)
     return out
 
 
-class Exercise:
-    """The exercise ledger, inside ``state`` (a dict persisted by the worker)."""
+def occurrences(s, start, end, anchor=None, tz=dt.timezone.utc):
+    """Due times (UTC epoch) of schedule ``s`` in [start, end] (a gap's placeholder included)."""
+    return [o["due"] for o in occurrence_details(s, start, end, anchor, tz)]
 
-    def __init__(self, state, mode="unavailable", configured="", tz=dt.timezone.utc):
+
+def _all_instants(s, start, end, anchor, tz):
+    """Every candidate instant (dues and fold alternates) in [start, end], for cadence and quiet windows."""
+    pad = 3600  # a fold's later instant is an hour after its due
+    return [t for o in occurrence_details(s, start - pad, end, anchor, tz)
+            for t in (o["due"], *o["alts"]) if start <= t <= end]
+
+
+class Exercise:
+    """The exercise ledger, inside ``state`` (a dict persisted by the worker).
+
+    ``tz_known`` is False while the site zone is missing or unreadable: ``tz`` is then only a UTC
+    stand-in for display, and nothing schedule-based is decided (no occurrences, no verdicts, no
+    exercise alerts raised or cleared) until the zone is known. A site set to UTC is known.
+    """
+
+    def __init__(self, state, mode="unavailable", configured="", tz=dt.timezone.utc, tz_known=True):
         self.s = state
         self.s.setdefault("occ", {})
         self.s.setdefault("history", [])
         self.s.setdefault("reads", [])
+        self.tz = tz
+        self.tz_known = tz_known
         self.mode = mode
         self.configured_text = configured or ""
         self.configured = parse_configured(configured, tz) if mode == "configured" else None
         self._said_unavailable = False
+        if not tz_known:
+            _once("no-zone", "exercise checks wait: the hub's time zone isn't set or isn't known "
+                             "(Settings > General > Location)")
 
     # -- the schedule ------------------------------------------------------------------------------
 
@@ -171,7 +226,7 @@ class Exercise:
             self._said_unavailable = True
             if self.mode == "configured":
                 log.warning("exercise checks are off: the exercise day and time couldn't be read "
-                            "(use a day and a time, like Sun 12:04 PM)")
+                            "(use a day and a time, like Sun 12:02 PM)")
             else:
                 log.info("exercise checks are off: Mobile Link hasn't shared the schedule and none is configured")
         return self.configured
@@ -201,7 +256,7 @@ class Exercise:
             if o.get("result") in FINAL or o.get("result") in ("missed", "unconfirmed"):
                 continue
             d = o["due"]
-            near = occurrences(new, d - 7 * 86400, d + 7 * 86400, anchor)
+            near = occurrences(new, d - 7 * 86400, d + 7 * 86400, anchor, self.tz)
             if d - EARLY > now and d not in near:
                 del self.s["occ"][key]  # historical, never missed
                 continue
@@ -238,17 +293,89 @@ class Exercise:
     # -- occurrences -------------------------------------------------------------------------------
 
     def _occ(self, now):
-        """Create occurrences whose window has opened since we started watching."""
+        """Create occurrences whose window has opened since we started watching.
+
+        A time in a spring-forward gap gets no occurrence (no verdict; logged once). A time in a
+        fall-back fold is one occurrence watched at both instants (``alts``).
+        """
         s = self.schedule()
         since = self.s.get("since")
         if s is None or since is None:
             return
-        for d in occurrences(s, since + EARLY, now + EARLY, self.s.get("anchor")):
-            self.s["occ"].setdefault(str(int(d)), {"due": d, "result": "pending"})
+        for x in occurrence_details(s, since + EARLY, now + EARLY, self.s.get("anchor"), self.tz):
+            if x["gap"]:
+                local = dt.datetime.fromtimestamp(x["due"], self.tz).date().isoformat()
+                _once(f"gap-{local}", "no exercise check on %s: its time doesn't exist that day "
+                                      "(the clocks go forward); the controller may skip or move it", local)
+                continue
+            o = self.s["occ"].setdefault(str(int(x["due"])), {"due": x["due"], "result": "pending", "v": LEDGER})
+            if x["alts"]:
+                o["alts"] = sorted(set(o.get("alts", [])) | set(x["alts"]))
         occ = self.s["occ"]
         if len(occ) > KEEP_OCC:
             for key in sorted(occ, key=lambda k: occ[k]["due"])[:len(occ) - KEEP_OCC]:
                 del occ[key]
+
+    def migrate(self, now):
+        """Retire exercise data placed by an older ledger; returns the retired due times, or None if not run.
+
+        0.1.0b2 read the vendor's time as UTC, so its occurrences, its bi-weekly anchor and the
+        exercise notes and events queued for them may sit at the wrong instant. Kept unchanged
+        because the schedule document didn't change, they would still be judged (a false miss at
+        the old time, and a second claim on the real run). This retires every occurrence that isn't
+        a valid occurrence of the schedule in force in the site zone, plus the anchor unless it is a
+        kept ok occurrence; the worker drops their unsent notes and events. Only exercise data is
+        touched. Runs once the zone is known and a schedule is in force, and again only if an
+        older version (a rollback) has added unstamped occurrences since.
+        """
+        occ = self.s["occ"]
+        stale = [k for k, o in occ.items() if o.get("v") != LEDGER]
+        if self.s.get("ledger") == LEDGER and not stale:
+            return None
+        if not stale and "anchor" not in self.s:
+            self.s["ledger"] = LEDGER  # nothing an older ledger placed: no zone needed to say so
+            return []
+        if not self.tz_known:
+            return None
+        s = self.schedule()
+        if s is None:
+            return None  # nothing is judged without a schedule; check when one is in force
+        retired = []
+        for key in stale:
+            o = occ[key]
+            near = [x for x in occurrence_details(s, o["due"] - 86400, o["due"] + 86400, None, self.tz)
+                    if not x["gap"] and abs(x["due"] - o["due"]) <= 60]
+            if near:
+                o["v"] = LEDGER
+                if near[0]["alts"]:
+                    o["alts"] = sorted(set(o.get("alts", [])) | set(near[0]["alts"]))
+                continue
+            retired.append(o["due"])
+            del occ[key]
+        anchor = self.s.get("anchor")
+        oks = [o["due"] for o in occ.values() if o.get("result") == "ok"]
+        if anchor is not None and anchor not in oks:
+            if oks:
+                self.s["anchor"] = max(oks)  # the latest exercise seen at a valid time
+            else:
+                del self.s["anchor"]
+        if retired:
+            # The real times are judged again only as far back as a result could still change (24 h), so
+            # older weeks aren't backfilled from evidence long gone (and can't stack up "not confirmed").
+            self.s["since"] = max(self.s.get("since") or 0, now - UPGRADE)
+            log.info("exercise ledger updated: %d check(s) at the wrong time retired (the schedule is "
+                     "the generator's own clock time)", len(retired))
+        self.s["ledger"] = LEDGER
+        return retired
+
+    def settled(self):
+        """True once no older-ledger exercise data is waiting for ``migrate``.
+
+        Until then, everything exercise-derived (the report's exercise fields, exercise and run
+        events, exercise and run notes, the missed/failed/unconfirmed alerts) is held: it may have
+        been worked out at the wrong time and can't be taken back once it has left.
+        """
+        return self.s.get("ledger") == LEDGER and all(o.get("v") == LEDGER for o in self.s["occ"].values())
 
     def start_watching(self, now):
         """The first good read: occurrences due before this are never judged."""
@@ -339,9 +466,14 @@ class Exercise:
                         return True
         return False
 
+    def _due_all(self, o):
+        return [o["due"], *o.get("alts", [])]
+
     def _p_covered(self, o):
-        """Connected reads with a known status from D - EARLY to D + LATE, no gap a run could hide in."""
-        d = o["due"]
+        """Connected reads with a known status over every candidate window [D - EARLY, D + LATE], no gap a run could hide in."""
+        return all(self._p_covered_at(d) for d in self._due_all(o))
+
+    def _p_covered_at(self, d):
         slow = SLOW_STEP + JITTER
         reads = [r for r in self.s["reads"] if d - EARLY - slow <= r[0] <= d + LATE + slow]
         if not reads or reads[0][0] > d - EARLY or reads[-1][0] < d + LATE:
@@ -355,8 +487,8 @@ class Exercise:
         return True
 
     def _disconnected(self, o):
-        d = o["due"]
-        return any(not c for t, _, c in self.s["reads"] if d - EARLY <= t <= d + LATE)
+        return any(not c for t, _, c in self.s["reads"]
+                   if any(d - EARLY <= t <= d + LATE for d in self._due_all(o)))
 
     def _unclassified(self, o):
         """A history row in the window whose status can't be read: it might be the exercise."""
@@ -367,8 +499,11 @@ class Exercise:
         return BAND_UNVERIFIED
 
     def judge(self, o, now):
-        """The outcome for occurrence ``o`` at ``now``: (result, started_at, minutes, why)."""
-        d = o["due"]
+        """The outcome for occurrence ``o`` at ``now``: (result, started_at, minutes, why).
+
+        With fall-back alternates, every deadline runs from the latest candidate instant ``d``.
+        """
+        d = max(self._due_all(o))
         lo_b, hi_b = (x * MIN for x in self._band())
         late = now >= d + LATE and o.get("result") in ("missed", "unconfirmed")
         h = self._h_run(o, late=late)
@@ -433,7 +568,7 @@ class Exercise:
 
     def step(self, now):
         """Judge open occurrences; returns ``[(occurrence, old_result)]`` for those that changed."""
-        if self.schedule() is None:
+        if self.schedule() is None or not self.tz_known:
             return []
         self._occ(now)
         changed = []
@@ -468,8 +603,12 @@ class Exercise:
         return max(occ, key=lambda o: o["due"]) if occ else None
 
     def next_due(self, now):
+        """The next exercise time; None while the zone isn't known. A gap day (no such time) is skipped."""
+        if not self.tz_known:
+            return None
         s = self.schedule()
-        nxt = occurrences(s, now, now + 62 * 86400, self.s.get("anchor"))
+        nxt = [x["due"] for x in occurrence_details(s, now, now + 62 * 86400, self.s.get("anchor"), self.tz)
+               if not x["gap"]]
         return nxt[0] if nxt else None
 
     def values(self, now):
@@ -484,17 +623,30 @@ class Exercise:
                 "next_exercise_at": self.next_due(now)}
 
     def hot(self, now):
-        """True inside [D - 5 min, D + 30 min] of an occurrence (1-min details cadence)."""
+        """True inside [D - 5 min, D + 30 min] of any candidate instant (1-min details cadence)."""
         s = self.schedule()
-        return bool(s) and any(occurrences(s, now - HOT[1], now + HOT[0], self.s.get("anchor")))
+        if not s or not self.tz_known:
+            return False
+        return bool(_all_instants(s, now - HOT[1], now + HOT[0], self.s.get("anchor"), self.tz))
 
     def in_window(self, t):
-        """True when ``t`` falls in any exercise window (so a run then isn't a "running" note)."""
+        """True when ``t`` falls in an exercise window (so a run then isn't a "running" note).
+
+        None when it can't be told: a schedule is in force but the site zone isn't known.
+        """
         s = self.schedule()
-        return bool(s) and any(occurrences(s, t - LATE, t + EARLY, self.s.get("anchor")))
+        if not s:
+            return False
+        if not self.tz_known:
+            return None
+        return bool(_all_instants(s, t - LATE, t + EARLY, self.s.get("anchor"), self.tz))
 
     def signals(self, tz, now):
-        """``{code: Signal}`` for the exercise family; empty when exercises aren't judged."""
+        """``{code: Signal}`` for the exercise family; empty when exercises aren't judged.
+
+        While the site zone isn't known, the missed/failed/unconfirmed alerts are neither raised
+        nor cleared (left out), so the hub keeps whatever it shows until they can be judged again.
+        """
         from .signals import clear, make  # noqa: PLC0415 - avoids an import cycle
 
         out = {}
@@ -513,6 +665,8 @@ class Exercise:
         if self.schedule() is None or not self.schedule().is_set:
             for code in ("exercise_missed", "exercise_failed", "exercise_unconfirmed"):
                 out[code] = clear(code)
+            return out
+        if not self.tz_known or not self.settled():
             return out
         decided = sorted((o for o in self.s["occ"].values() if o.get("result") not in (None, "pending")),
                          key=lambda o: o["due"])

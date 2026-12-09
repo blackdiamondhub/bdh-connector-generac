@@ -184,7 +184,7 @@ def exercise_unconfirmed_text(due, tz, now):
 
 EXERCISE_UNSCHEDULED = "No exercise schedule is set, so it never runs its weekly test."
 EXERCISE_UNSCHEDULED_EMPTY = (f"Exercises aren't being checked: no exercise day and time is entered in {SETTINGS_PATH}. "
-                              "Use a day and a time, like Sun 12:04 PM.")
+                              "Use a day and a time, like Sun 12:02 PM.")
 
 
 def exercise_unscheduled_configured_text(value):
@@ -193,7 +193,7 @@ def exercise_unscheduled_configured_text(value):
     if not shown:
         return EXERCISE_UNSCHEDULED_EMPTY
     return (f"Exercises aren't being checked: the exercise day and time in {SETTINGS_PATH} (\"{shown}\") "
-            "can't be read. Use a day and a time, like Sun 12:04 PM.")
+            "can't be read. Use a day and a time, like Sun 12:02 PM.")
 
 
 def login_text(reason, retry_at=None, tz=None, now=None):

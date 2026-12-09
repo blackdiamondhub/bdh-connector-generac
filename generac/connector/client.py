@@ -959,7 +959,9 @@ class Schedule:
     is_set: bool
     interval: int | None = None  # 0 weekly, 1 bi-weekly, 2 monthly
     day: int | None = None       # weekly: 0-6 Sunday-Saturday; monthly: 1-28
-    time_utc: str | None = None  # "HH:MM"
+    # "HH:MM" on the controller's clock, i.e. site wall time. The vendor calls the field ``timeUtc``,
+    # but it isn't UTC: Sun Peaks reads "12:02" and its exercises start at 19:02 UTC (12:02 MST).
+    wall_time: str | None = None
     extra: dict = field(default_factory=dict)
 
 
