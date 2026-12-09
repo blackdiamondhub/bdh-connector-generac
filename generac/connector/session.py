@@ -312,7 +312,9 @@ class AuthGate:
             except client.GeneracError as exc:
                 self.state["login_failures"] = failures + 1
                 self._save()
-                log.warning("Mobile Link sign-in failed: %s", type(exc).__name__)
+                # str(exc) is the class name, the HTTP status and a fixed detail word (never vendor
+                # text or a secret), e.g. "ForbiddenRequest cookie step".
+                log.warning("Mobile Link sign-in failed: %s", exc)
                 return False
             salt = _random.token_hex(16)
             epoch = self.state.get("epoch") or _random.token_hex(16)

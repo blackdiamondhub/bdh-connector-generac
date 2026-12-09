@@ -501,6 +501,12 @@ class AuthTransport:
                     raise ForbiddenRequest(detail="secret placement")
 
     def send(self, step, url, **kwargs):
+        if step not in COOKIE_STEPS:
+            # Auth0 sets its device cookies (did, did_compat) on every answer, the token endpoint's
+            # use_dpop_nonce 400 included. Steps outside the form flow (the authorize start, the code
+            # exchange, its nonce retry and every refresh) start from an empty jar, so they never
+            # carry one; the guard still refuses any Cookie header on them.
+            self.drop_cookies()
         self.expect = step
         try:
             return self.session.request(AUTH_STEPS[step][0], url, allow_redirects=False,

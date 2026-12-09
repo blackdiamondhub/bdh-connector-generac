@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.0b2
+
+Fix: the live Mobile Link sign-in never completed.
+
+- Auth0 sets its device cookies (`did`, `did_compat`) on every answer, including
+  the token endpoint's `use_dpop_nonce` 400. The code exchange's nonce retry then
+  carried them, and the connector's own guard refused the request
+  (`ForbiddenRequest cookie step`). Token requests (the code exchange, its nonce
+  retry and every refresh) now start from an empty cookie jar. The guard is unchanged.
+- A failed sign-in logs the error class, the HTTP status and a fixed detail word
+  (for example `ForbiddenRequest cookie step`), never vendor text or a secret.
+- The test fakes now model what the vendor does live: device cookies on every Auth0
+  answer, a new DPoP nonce with each token, and a load-balancer cookie on Mobile Link
+  answers.
+
 ## 0.1.0b1
 
 First beta: Sun Peaks side by side with Home Assistant.
