@@ -200,16 +200,37 @@ class SettingsCopyPinTests(unittest.TestCase):
                     self.assertEqual("tries again by itself" in text, reason in session.TIMED_BLOCKS,
                                      (reason, text))
 
+    # The one approved use of "utility" in settings copy (UX §D): it says when the charger runs, nothing about
+    # outages. It is allowed word for word, in the low-battery help only.
+    UTILITY_OK = ("low_battery_v", "With utility power on, the charger keeps a healthy battery at about 13–14.7 V;")
+
+    @classmethod
+    def outage_claims(cls, key, text):
+        """What in ``text`` reads as an outage claim (empty if nothing)."""
+        if key == cls.UTILITY_OK[0]:
+            text = text.replace(cls.UTILITY_OK[1], "")
+        low = text.lower()
+        found = [w for w in ("Power is out", "Power back on") if w in text]
+        found += [m.group(0) for m in re.finditer(r"\b(outage\w*|utility)\b", low)]
+        found += [m.group(0) for m in re.finditer(r"\bpower\b[^.;]*\b(cut|back|restor\w*)\b", low)]
+        return found
+
     def test_settings_help_promises_no_outage_alerts(self):
         for s in contract.SETTINGS:
             for text in (s.label, s.help):
-                self.assertNotIn("Power is out", text)
-                self.assertNotIn("Power back on", text)
-                self.assertNotRegex(text.lower(), r"\boutage")
-                # "With utility power on" (battery help, UX §D) only says when the
-                # charger runs; utility power must never be tied to going out,
-                # coming back or being alerted on.
-                self.assertNotRegex(
-                    text.lower(),
-                    r"\butility\b[^.;]*\b(out|off|fail\w*|loss|lost|down|back|restor\w*"
-                    r"|alert\w*|notif\w*|tells?|knows?)\b")
+                self.assertEqual(self.outage_claims(s.key, text), [], (s.key, text))
+
+    def test_the_outage_guard_catches_claims(self):
+        for key in ("low_battery_v", "confirm_power_out", "email"):
+            for text in ("The hub tells you when utility power goes away.",
+                         "The hub detects loss of utility power.",
+                         "Sends a notification when the power is cut.",
+                         "Sends a notification when the power comes back.",
+                         "Notifies you once power is restored.",
+                         "Alerts you to an outage."):
+                self.assertTrue(self.outage_claims(key, text), (key, text))
+        # The approved sentence is allowed in its own setting only, and only word for word.
+        self.assertTrue(self.outage_claims("confirm_power_out", self.UTILITY_OK[1]))
+        self.assertTrue(self.outage_claims("low_battery_v", "With utility power on, the hub tells you."))
+        self.assertTrue(self.outage_claims("low_battery_v",
+                                           self.UTILITY_OK[1] + " It tells you when utility power fails."))

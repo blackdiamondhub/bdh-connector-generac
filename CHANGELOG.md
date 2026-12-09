@@ -12,6 +12,10 @@
   and with the charger off (about 12.6–12.8 V).
 - Sample data: a restart no longer looks like a new account. The sign-in now saves its
   account marker, so the connection, readings and exercise history survive a restart.
+- Upgrading from b3 re-reads the generator list once to fill in the name count and model.
+  If that list call fails, the generator already verified for this account keeps being
+  monitored, and the list is retried every 15 minutes.
+
 ## 0.1.0b3
 
 Fix: the exercise time from Mobile Link was read as UTC.

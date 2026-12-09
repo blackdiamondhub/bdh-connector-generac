@@ -48,6 +48,7 @@ RETRY_S = (30, 60, 120)
 HISTORY_S = 3600
 SCHEDULE_S = 6 * 3600
 LIST_S = 12 * 3600
+LIST_META_S = 15 * 60  # retry for a list refresh that only completes metadata (name count, model)
 REGISTER_S = 600
 DISABLE_S = 24 * 3600
 HISTORY_PAGE = 20
@@ -410,14 +411,22 @@ class Connector:
         due = st["due"]
         cur = self._binding()
         listed = st.get("listed") or {}
-        fresh = (bool(st.get("apparatus")) and "count" in st["apparatus"]  # b3 and earlier kept no count
-                 and all(listed.get(k) == v for k, v in cur.items()))
-        if fresh and now < due.get("list", 0):
+        # Two separate questions. "verified": this generator was listed under the current account and data
+        # source, so it is safe to poll. "complete": its metadata is current (b3 and earlier kept no count or
+        # model). Incomplete metadata only makes the list due now; it never stops monitoring.
+        verified = bool(st.get("apparatus")) and all(listed.get(k) == v for k, v in cur.items())
+        complete = verified and "count" in st["apparatus"]
+        until = due.get("list", 0) if complete else due.get("list_meta", 0)
+        if verified and now < until:
             return st["apparatus"]
         ok, raw = self._call("list", self.api.apparatus_list, now)
         if not ok:
-            # Only a generator listed under this account and data source is ever used.
-            return st["apparatus"] if fresh and raw != "login" else None
+            # Only a generator listed under this account and data source is ever used. A failed refresh keeps
+            # polling it; incomplete metadata is fetched again after LIST_META_S.
+            if verified and not complete:
+                due["list_meta"] = now + LIST_META_S
+            return st["apparatus"] if verified and raw != "login" else None
+        due.pop("list_meta", None)
         found = client.parse_list(raw)
         if not found:
             log.warning("no generator on this Mobile Link account")
