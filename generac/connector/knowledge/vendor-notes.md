@@ -47,7 +47,10 @@ later control, with its own plan).
   (verified live 2026-12-09: the Sun Peaks unit reads `12:02`, and its status
   history shows every exercise since Nov 1 starting 19:01–19:02 UTC, i.e. 12:02 MST).
   The connector places each occurrence on its site-local date with zoneinfo, so a
-  zone with daylight saving keeps the same wall time all year. The Mobile Link web
+  zone with daylight saving keeps the same wall time all year. What the controller does
+  with a time that doesn't exist (clocks forward) or happens twice (clocks back) is not
+  known: the connector gives the first no verdict and watches both instants of the
+  second. The Mobile Link web
   app shows it with `moment.utc(...).format("hh:mm A")`, which prints it unchanged.
 - Utility loss: the bundle defines a status map with `RunningUtilityLoss: 400`,
   but no route is known to carry it. Until one does, `utility_lost` is null and

@@ -5,9 +5,11 @@ clock. Mobile Link calls that field ``timeUtc`` but it is site wall time; the ri
 UTC, so the rig's exercise is at 19:04 UTC.
 """
 
+import copy
 import datetime as dt
 import itertools
 import unittest
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from bdh_sdk import appliances as ap
@@ -577,6 +579,343 @@ class SampleWallTimeTests(unittest.TestCase):
         due = ts(2026, 12, 13, 20, 2)  # 12:02 PM PST
         occ = self._run(LOS_ANGELES, due)
         self.assertEqual(occ[str(int(due))]["result"], "ok")
+
+
+WRONG = ts(2026, 12, 13, 12, 2)  # 0.1.0b2's reading of the Sun Peaks schedule: 12:02 UTC, 5:02 AM at the lodge
+
+
+class LedgerMigrationTests(_ExerciseRig):
+    """A ledger written by 0.1.0b2 (vendor time read as UTC) is corrected once, on upgrade, exercise data only.
+
+    Phase 1 runs with the site zone at UTC, which places the vendor's 12:02 exactly where 0.1.0b2 did;
+    the ledger is then put in 0.1.0b2's format (no marker, no stamps) and the connector restarts at the
+    lodge zone, as the upgrade does.
+    """
+
+    zone = PHOENIX
+
+    def setUp(self):
+        super().setUp()
+        self.cloud.schedule = dict(SP_VENDOR)
+
+    def make(self):
+        conn = super().make()
+        conn.tz = self.zone
+        return conn
+
+    def _as_b2(self):
+        ex = self.conn.state["exercise"]
+        ex.pop("ledger", None)
+        for o in ex["occ"].values():
+            o.pop("v", None)
+        self.conn.save()
+
+    def _upgrade(self):
+        self.zone = PHOENIX
+        self._as_b2()
+        return self.restart()
+
+    def test_the_old_wrong_time_miss_is_retired_and_the_real_exercise_judged(self):
+        self.zone = UTC
+        self.conn.tz = UTC
+        self.connect()
+        self.until(SP_DUE - 2 * 3600)
+        self.assertEqual(self.occ(WRONG)["result"], "missed")  # what 0.1.0b2 did at the lodge
+        self.assertIn("exercise_missed", self.active())
+        self.conn.state["exercise"]["anchor"] = WRONG
+        self._upgrade()
+        self.run_exercise(SP_DUE - 6, minutes=13)
+        self.until(SP_DUE + 4 * 3600)
+        occ = self.conn.state["exercise"]["occ"]
+        self.assertNotIn(str(int(WRONG)), occ)
+        self.assertEqual(self.occ(SP_DUE)["result"], "ok")
+        self.assertNotIn("exercise_missed", self.active())
+        self.assertEqual(self.conn.state["exercise"]["ledger"], exercise.LEDGER)
+        self.assertEqual(self.conn.state["exercise"]["anchor"], SP_DUE)
+        self.assertEqual(self.phone.keys("exercise:"), ["exercise:2026-12-13"])
+
+    def test_two_occurrences_claiming_one_run_leave_one_result_and_one_note(self):
+        self.zone = UTC
+        self.conn.tz = UTC
+        self.connect()
+        self.phone.up = False  # 0.1.0b2's note for it is still queued at the upgrade
+        self.run_exercise(SP_DUE - 6, minutes=13)
+        self.until(SP_DUE + 3 * 3600)
+        wrong = self.occ(WRONG)
+        self.assertEqual((wrong["result"], wrong.get("ok_late")), ("ok", True))  # the 5:02 AM check took the 12:02 run
+        self.assertEqual(self.conn.state["exercise"]["anchor"], WRONG)
+        self.assertEqual([n["key"] for n in self.conn.state["notes"]["outbox"] if n["key"].startswith("exercise:")],
+                         ["exercise:2026-12-13"])
+        self.conn.state["events"].append({"kind": "exercise_completed", "at": SP_DUE,
+                                          "data": {"due_at": WRONG, "result": "ok"}})
+        self.conn.save()
+        self.phone.up = True
+        conn = self._upgrade()
+        n = len(self.events("exercise_completed"))
+        conn.pass_once()
+        self.assertFalse([e for e in conn.state["events"] if e["data"].get("due_at") == WRONG])
+        self.until(SP_DUE + 6 * 3600)
+        self.assertNotIn(str(int(WRONG)), conn.state["exercise"]["occ"])
+        right = self.occ(SP_DUE)
+        self.assertEqual(right["result"], "ok")
+        self.assertAlmostEqual(right["started_at"], SP_DUE - 6, delta=2 * MIN)
+        self.assertEqual(conn.state["exercise"]["anchor"], SP_DUE)
+        self.assertEqual(self.phone.keys("exercise:"), ["exercise:2026-12-13"])  # exactly one note
+        body = next(n["body"] for n in self.phone.sent if n["key"].startswith("exercise:"))
+        self.assertIn("12:01", body)  # written at the lodge's time, not 0.1.0b2's queued UTC copy (7:01 PM)
+        self.assertEqual(self.phone.keys("engine_"), [])  # 0.1.0b2 took the exercise for an unscheduled run
+        after = self.events("exercise_completed")[n:]
+        self.assertEqual([e["data"]["due_at"] for e in after], [SP_DUE])
+        self.assertNotIn("exercise_missed", self.active())
+
+    def test_it_runs_once_and_again_only_for_entries_an_older_version_added(self):
+        self.connect()
+        self.run_exercise(SP_DUE - 6, minutes=13)
+        self.until(SP_DUE + 4 * 3600)
+        ex = self.conn.state["exercise"]
+        self.assertEqual(ex["ledger"], exercise.LEDGER)
+        before = {k: dict(o) for k, o in ex["occ"].items()}
+        self.restart().pass_once()
+        self.assertEqual(self.conn.state["exercise"]["occ"], before)  # nothing re-checked or changed
+        # A rollback to 0.1.0b2 adds its wrong-time entries (unstamped) next to ours; upgrading again retires them.
+        nxt = WRONG + 7 * 86400
+        self.conn.state["exercise"]["occ"][str(int(nxt))] = {"due": nxt, "result": "missed", "decided_at": nxt}
+        self.conn.save()
+        conn = self.restart()
+        conn.pass_once()
+        self.assertNotIn(str(int(nxt)), conn.state["exercise"]["occ"])
+        self.assertEqual(conn.state["exercise"]["occ"][str(int(SP_DUE))]["result"], "ok")
+        self.assertEqual(conn.state["exercise"]["anchor"], SP_DUE)
+
+    def test_a_wrong_anchor_falls_back_to_the_latest_valid_exercise(self):
+        self.connect()
+        self.run_exercise(SP_DUE - 6, minutes=13)
+        self.until(SP_DUE + 4 * 3600)
+        ex = self.conn.state["exercise"]
+        ex["anchor"] = WRONG + 7 * 86400  # 0.1.0b2 took a later run at its wrong time as the bi-weekly anchor
+        ex["occ"][str(int(WRONG + 7 * 86400))] = {"due": WRONG + 7 * 86400, "result": "ok"}
+        self.conn.save()
+        conn = self.restart()
+        conn.exercise  # noqa: B018 - building it runs the migration
+        self.assertEqual(conn.state["exercise"]["anchor"], SP_DUE)
+
+    def test_older_weeks_are_not_backfilled_after_the_upgrade(self):
+        self.zone = UTC
+        self.conn.tz = UTC
+        self.connect()
+        self.until(SP_DUE + 14 * 86400 + 3 * 3600)  # three Sundays under the old reading, none watched at 12:02 MST
+        self._upgrade()
+        self.until(SP_DUE + 14 * 86400 + 6 * 3600)
+        dues = sorted(o["due"] for o in self.conn.state["exercise"]["occ"].values())
+        self.assertEqual(dues, [SP_DUE + 14 * 86400])  # only one recent enough to judge from what's still held
+        self.assertNotIn("exercise_unconfirmed", self.active())
+        self.assertNotIn("exercise_missed", self.active())
+
+    def test_it_touches_exercise_data_only(self):
+        self.zone = UTC
+        self.conn.tz = UTC
+        self.connect()
+        self.cloud.at(self.clock.t + 60, apparatusStatus=5, statusLabel="Fault")
+        self.until(SP_DUE - 2 * 3600)
+        self.assertIn("fault", self.active())
+        auth = Path(self.dir) / "auth_state.json"
+        auth_before = auth.read_text(encoding="utf-8") if auth.exists() else None
+        keep = {k: copy.deepcopy(self.conn.state.get(k)) for k in ("signals", "accepted", "epoch", "bound", "listed")}
+        self._upgrade()
+        self.conn.exercise  # noqa: B018 - building it runs the migration
+        self.assertEqual(auth.read_text(encoding="utf-8") if auth.exists() else None, auth_before)
+        for k, v in keep.items():
+            self.assertEqual(self.conn.state.get(k), v, k)
+        self.assertNotIn(str(int(WRONG)), self.conn.state["exercise"]["occ"])
+
+
+def _feed(ex, t0, t1, run=None, skip=None):
+    """Connected reads every minute over [t0, t1], judged as they come: Ready, or exercising during ``run``
+    (start, minutes); none during ``skip`` (a, b)."""
+    t = t0
+    while t <= t1:
+        if not (skip and skip[0] <= t <= skip[1]):
+            st = 3 if run and run[0] <= t < run[0] + run[1] * MIN else 1
+            ex.on_read(t, st, True)
+            ex.step(t)
+        t += MIN
+
+
+class DaylightSavingVerdictTests(unittest.TestCase):
+    """Times that don't exist or happen twice (America/Los_Angeles 2026), for vendor and manual schedules alike."""
+
+    GAP_DAY = ts(2026, 3, 8)  # 2:00-3:00 AM doesn't exist
+    FOLD_EARLY = ts(2026, 11, 1, 8, 30)  # 1:30 AM PDT
+    FOLD_LATE = ts(2026, 11, 1, 9, 30)  # 1:30 AM PST
+
+    def setUp(self):
+        exercise._logged.clear()
+
+    def _ex(self, kind, hhmm, t0):
+        if kind == "vendor":
+            ex = exercise.Exercise({}, tz=LOS_ANGELES)
+            ex.set_vendor_schedule(client.parse_schedule({"scheduleIsSet": True, "interval": 0, "day": 0,
+                                                          "timeUtc": hhmm}), t0)
+        else:
+            ex = exercise.Exercise({}, "configured", f"Sun {hhmm}", tz=LOS_ANGELES)
+        ex.start_watching(t0)
+        return ex
+
+    def test_a_time_in_the_spring_forward_gap_gets_no_verdict(self):
+        for kind in ("vendor", "manual"):
+            with self.subTest(kind):
+                exercise._logged.clear()
+                ex = self._ex(kind, "02:30", self.GAP_DAY + 8 * 3600)
+                with self.assertLogs("generac.connector.exercise", "WARNING") as logs:
+                    _feed(ex, self.GAP_DAY + 8 * 3600, self.GAP_DAY + 15 * 3600)  # fully watched, no run
+                self.assertEqual(ex.s["occ"], {})  # never a miss
+                self.assertNotIn("exercise_missed", {c for c, s in ex.signals(LOS_ANGELES, self.GAP_DAY + 15 * 3600)
+                                                     .items() if s.active})
+                self.assertEqual(sum("doesn't exist" in m for m in logs.output), 1)
+                self.assertIsNone(ex.latest(self.GAP_DAY + 15 * 3600))
+                # The next Sunday, the same watching and no run is a miss: the gap was the only exemption.
+                nxt = ts(2026, 3, 15, 9, 30)  # 2:30 AM PDT
+                _feed(ex, nxt - 3600, nxt + 3 * 3600)
+                self.assertEqual(ex.s["occ"][str(int(nxt))]["result"], "missed")
+                self.assertEqual(ex.next_due(self.GAP_DAY), nxt)  # the gap day isn't offered as the next one
+
+    def test_a_repeated_time_is_one_occurrence_watched_at_both_instants(self):
+        for kind in ("vendor", "manual"):
+            for at in (self.FOLD_EARLY, self.FOLD_LATE):
+                with self.subTest(kind=kind, run_at=at):
+                    ex = self._ex(kind, "01:30", self.FOLD_EARLY - 3600)
+                    _feed(ex, self.FOLD_EARLY - 3600, self.FOLD_LATE + 3 * 3600, run=(at, 12))
+                    self.assertEqual(list(ex.s["occ"]), [str(int(self.FOLD_EARLY))])
+                    o = ex.s["occ"][str(int(self.FOLD_EARLY))]
+                    self.assertEqual(o["alts"], [self.FOLD_LATE])
+                    self.assertEqual(o["result"], "ok")
+                    self.assertAlmostEqual(o["started_at"], at, delta=STEP_S)
+
+    def test_a_repeated_time_is_missed_only_when_both_instants_were_watched(self):
+        for kind in ("vendor", "manual"):
+            with self.subTest(kind):
+                ex = self._ex(kind, "01:30", self.FOLD_EARLY - 3600)
+                _feed(ex, self.FOLD_EARLY - 3600, self.FOLD_EARLY + 2 * 3600 + 10 * MIN)
+                o = ex.s["occ"][str(int(self.FOLD_EARLY))]
+                self.assertEqual(o["result"], "pending")  # the later 1:30 AM's window is still open
+                _feed(ex, self.FOLD_EARLY + 2 * 3600 + 11 * MIN, self.FOLD_LATE + 3 * 3600)
+                self.assertEqual(o["result"], "missed")
+            with self.subTest(kind + ", the later instant unwatched"):
+                ex = self._ex(kind, "01:30", self.FOLD_EARLY - 3600)
+                _feed(ex, self.FOLD_EARLY - 3600, self.FOLD_LATE + 4 * 3600,
+                      skip=(self.FOLD_LATE + 65 * MIN, self.FOLD_LATE + 90 * MIN))  # after the earlier window closed
+                self.assertEqual(ex.s["occ"][str(int(self.FOLD_EARLY))]["result"], "unconfirmed")
+
+    def test_deadlines_run_from_the_latest_candidate_time(self):
+        """An edit moves a check whose window is open: it waits for the new time and confirms the run there."""
+        t0 = ts(2026, 12, 13, 11)
+        sched = {"scheduleIsSet": True, "interval": 0, "day": 0}
+        ex = exercise.Exercise({}, tz=UTC)
+        ex.set_vendor_schedule(client.parse_schedule(dict(sched, timeUtc="12:00")), t0)
+        ex.start_watching(t0)
+        _feed(ex, t0, ts(2026, 12, 13, 12, 5))
+        ex.set_vendor_schedule(client.parse_schedule(dict(sched, timeUtc="16:00")), ts(2026, 12, 13, 12, 5))
+        o = ex.s["occ"][str(int(ts(2026, 12, 13, 12)))]
+        self.assertEqual(o["alts"], [ts(2026, 12, 13, 16)])
+        seen = set()
+        t = ts(2026, 12, 13, 12, 6)
+        while t <= ts(2026, 12, 13, 19):
+            _feed(ex, t, t, run=(ts(2026, 12, 13, 16), 12))
+            seen.add(o["result"])
+            t += MIN
+        self.assertEqual(o["result"], "ok")
+        self.assertEqual(seen, {"pending", "ok"})  # never "unconfirmed" before the new time came
+
+
+STEP_S = 2 * MIN
+
+
+class SiteZoneTests(_ExerciseRig):
+    """Schedule verdicts wait for a known site zone; UTC stands in for display only. A site set to UTC is known."""
+
+    def setUp(self):
+        self._zone = None
+        super().setUp()
+        exercise._logged.clear()
+
+    def make(self):
+        conn = super().make()
+        conn.tz = None  # the hub's Location setting decides
+        return conn
+
+    def set_zone(self, name):
+        from unittest import mock
+
+        from bdh_sdk.location import Location
+
+        if self._zone:
+            self._zone.stop()
+        self._zone = mock.patch("bdh_sdk.location.location",
+                                return_value=None if name is None else Location(timezone=name))
+        self._zone.start()
+
+    def tearDown(self):
+        if self._zone:
+            self._zone.stop()
+            self._zone = None
+        super().tearDown()
+
+    def _no_verdicts(self, name):
+        self.set_zone(name)
+        key = self.connect()
+        self.until(SUNDAY + 4 * 3600)  # fully watched, no run: a miss at a known zone
+        self.assertEqual(self.conn.state["exercise"]["occ"], {})
+        self.assertEqual(self.signals("exercise_missed"), [])  # neither raised nor cleared
+        self.assertIsNone(self.values(key).get("next_exercise_at"))
+        self.assertEqual(self.conn.zone(), (UTC, False))
+
+    def test_a_missing_zone_decides_nothing(self):
+        self._no_verdicts(None)
+
+    def test_an_invalid_zone_decides_nothing(self):
+        self._no_verdicts("Mars/Olympus_Mons")
+
+    def test_a_site_set_to_utc_is_known(self):
+        self.set_zone("UTC")
+        self.connect()
+        self.until(SUNDAY + 4 * 3600)
+        self.assertEqual(self.occ()["result"], "missed")
+        self.assertIn("exercise_missed", self.active())
+
+    def test_verdicts_resume_once_the_location_appears(self):
+        self.cloud.schedule = dict(SP_VENDOR)
+        self.set_zone(None)
+        key = self.connect()
+        self.until(SP_DUE - 3600)
+        self.assertEqual(self.conn.state["exercise"]["occ"], {})
+        self.set_zone("America/Phoenix")
+        self.run_exercise(SP_DUE - 6, minutes=13)
+        self.until(SP_DUE + 4 * 3600)
+        self.assertEqual(self.occ(SP_DUE)["result"], "ok")
+        self.assertEqual(self.values(key)["next_exercise_at"], SP_DUE + 7 * 86400)
+        self.assertEqual([o["due"] for o in self.conn.state["exercise"]["occ"].values()], [SP_DUE])
+
+    def test_losing_the_zone_leaves_exercise_alerts_as_they_are(self):
+        self.set_zone("UTC")
+        self.connect()
+        self.until(SUNDAY + 4 * 3600)
+        self.assertIn("exercise_missed", self.active())
+        sent = len(self.signals("exercise_missed"))
+        self.set_zone(None)
+        out = SUNDAY + 3 * 86400  # mid-week: a run we can't place against the exercise time
+        self.cloud.at(out, apparatusStatus=2, statusLabel="Running")
+        self.cloud.at(out + 20 * MIN, apparatusStatus=1, statusLabel="Ready to run")
+        self.run_exercise(SUNDAY + 7 * 86400)
+        self.until(SUNDAY + 7 * 86400 + 4 * 3600)
+        self.assertEqual(len([s for s in self.signals("exercise_missed")[sent:] if not s["active"]]), 0)
+        self.assertIn("exercise_missed", self.active())  # not cleared on a guess
+        self.assertEqual(self.phone.keys("engine_"), [])  # can't tell it's outside the exercise time: no note
+        kinds = [e["data"].get("run_kind") for e in self.events("run_recorded")]
+        self.assertEqual(kinds, ["run"])  # recorded, never claimed as an exercise-window run
+        self.set_zone("UTC")
+        self.until(SUNDAY + 7 * 86400 + 6 * 3600)
+        self.assertEqual(self.occ(SUNDAY + 7 * 86400)["result"], "ok")  # judged once the zone is back
+        self.assertNotIn("exercise_missed", self.active())
 
 
 if __name__ == "__main__":

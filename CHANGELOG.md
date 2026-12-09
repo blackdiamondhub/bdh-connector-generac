@@ -11,6 +11,15 @@ Fix: the exercise time from Mobile Link was read as UTC.
   on its site-local date with zoneinfo, so daylight saving keeps the same wall time.
 - The sample generator exercises at 12:02 PM site time, like a real controller.
 - Examples in the exercise day and time setting now say Sun 12:02 PM.
+- Upgrade: exercise checks that 0.1.0b2 placed at the wrong time (and their unsent exercise
+  notes and events, and run notes for a run in the real exercise window) are retired once,
+  marked by a ledger version. Nothing else in the saved state changes, and 0.1.0b2 still
+  reads the file after a rollback (its new wrong-time entries are retired on the next upgrade).
+- Daylight saving: an exercise time that doesn't exist (clocks go forward) gets no verdict
+  and is logged once; one that happens twice (clocks go back) is one check, watched at both
+  times, and is only a miss when both were watched.
+- Exercise verdicts wait until the hub's time zone is set and known (a site set to UTC
+  counts). Until then nothing is decided and exercise alerts stay as they are.
 
 ## 0.1.0b2
 

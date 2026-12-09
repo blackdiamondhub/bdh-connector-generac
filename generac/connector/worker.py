@@ -23,6 +23,7 @@ import threading
 import time
 import traceback
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from bdh_sdk import appliances as ap
 
@@ -91,13 +92,29 @@ def read_settings(get=None):
     return out
 
 
-def _site_tz():
+def _site_zone():
+    """``(tzinfo, known)``: the hub's zone, or UTC with known=False when it is missing or unreadable.
+
+    ``bdh_sdk.location.tzinfo()`` silently falls back to UTC; exercise verdicts must not, so the
+    setting is read here. A site explicitly set to UTC is known.
+    """
     try:
         from bdh_sdk import location
 
-        return location.tzinfo()
-    except Exception:  # noqa: BLE001 - formatting falls back to UTC
-        return dt.timezone.utc
+        where = location.location()
+        name = where.timezone if where else ""
+    except Exception:  # noqa: BLE001 - an unreadable setting is an unknown zone
+        name = ""
+    if not name:
+        return dt.timezone.utc, False
+    try:
+        return ZoneInfo(name), True
+    except (ZoneInfoNotFoundError, ValueError):
+        return dt.timezone.utc, False
+
+
+def _site_tz():
+    return _site_zone()[0]
 
 
 class Connector:
@@ -163,6 +180,10 @@ class Connector:
     def tzinfo(self):
         return self.tz or _site_tz()
 
+    def zone(self):
+        """``(tzinfo, known)``; a zone given to the constructor (tests, the rig) is known."""
+        return (self.tz, True) if self.tz else _site_zone()
+
     @property
     def monitor(self):
         return signals.Monitor(self.state["signals"])
@@ -170,12 +191,31 @@ class Connector:
     @property
     def exercise(self):
         s = self.settings
-        tz = self.tzinfo()
-        sig = (s["exercise_mode"], s["exercise_schedule"], str(tz), id(self.state["exercise"]))
+        tz, known = self.zone()
+        sig = (s["exercise_mode"], s["exercise_schedule"], str(tz), known, id(self.state["exercise"]))
         if self._ex is None or self._ex_sig != sig:
-            self._ex = Exercise(self.state["exercise"], s["exercise_mode"], s["exercise_schedule"], tz)
+            self._ex = Exercise(self.state["exercise"], s["exercise_mode"], s["exercise_schedule"], tz, known)
             self._ex_sig = sig
+        self._migrate(self._ex)
         return self._ex
+
+    def _migrate(self, ex):
+        """Retire exercise data an older ledger placed at the wrong time, with its unsent notes and events."""
+        retired = ex.migrate(self.clock())
+        if not retired:
+            return
+        gone = set(retired)
+        self.state["events"] = [e for e in self.state["events"]
+                                if not (e["kind"] == "exercise_completed" and e["data"].get("due_at") in gone)]
+        out = self.outbox
+        for due in retired:
+            site_date = dt.datetime.fromtimestamp(due, dt.timezone.utc).astimezone(ex.tz).date()
+            out.drop(f"exercise:{site_date.isoformat()}")
+        # A run in the real exercise window was taken for an unscheduled one: its queued notes are wrong too.
+        for n in list(self.state["notes"].get("outbox", [])):
+            kind, _, start = n["key"].partition(":")
+            if kind in ("engine_start", "engine_stop") and start.isdigit() and ex.in_window(int(start)):
+                out.drop(n["key"])
 
     @property
     def outbox(self):
@@ -534,7 +574,9 @@ class Connector:
         if st == 2:
             if not run.get("start"):
                 # A run already going when we had no earlier reading: we didn't see it start, so no notes.
-                run.update(start=now, noted=False, quiet=ex.in_window(now), inherited=known is None)
+                # quiet: in an exercise window, or can't tell (zone unknown): no "outside its exercise time" note.
+                w = ex.in_window(now)
+                run.update(start=now, noted=False, quiet=w is not False, window=w is True, inherited=known is None)
             if not run["noted"] and not run["quiet"] and not run.get("inherited") and \
                     now - run["start"] >= NOTE_RUN_AFTER_S:
                 title, body = words.note_running(run["start"], tz, now)
@@ -548,7 +590,7 @@ class Connector:
         minutes = round((end - start) / 60, 1)
         self._event("engine_stopped", end, started_at=start, minutes=minutes, start_seen=not run.get("inherited"))
         self._event("run_recorded", end, started_at=start, ended_at=end, minutes=minutes,
-                    run_kind="exercise_window" if run.get("quiet") else "run", start_seen=not run.get("inherited"))
+                    run_kind="exercise_window" if run.get("window", run.get("quiet")) else "run", start_seen=not run.get("inherited"))
         # The run is over: a start note still queued (the phone was down) would now be stale news.
         self.outbox.drop(f"engine_start:{int(start)}")
         if not run.get("quiet") and not run.get("inherited") and \
