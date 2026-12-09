@@ -161,6 +161,19 @@ class Auth0RetryAfterTests(Rig):
         self.assertEqual(self.cloud.calls.count("authorize"), 2)
         self.assertIn("details", self.cloud.calls)
 
+    def test_a_resume_429_is_held_for_its_retry_after_across_a_restart(self):
+        self.cloud.fail["resume"] = 429
+        self.cloud.retry_after = 3 * 86400
+        self.run_for(60)
+        self.assertEqual(self.cloud.calls.count("authorize"), 1)
+        self.assertEqual(self.conn.gate.block["reason"], "blocked")  # a throttle, not an unexpected page
+        self.restart()
+        self.run_for(2 * 86400)
+        self.assertEqual(self.cloud.calls.count("authorize"), 1)  # the 24 h hold alone would have retried
+        self.run_for(int(1.5 * 86400))
+        self.assertEqual(self.cloud.calls.count("authorize"), 2)
+        self.assertIn("details", self.cloud.calls)
+
     def test_a_refresh_retry_after_stops_auth0_and_mobile_link(self):
         self.run_for(H)
         stamps = []

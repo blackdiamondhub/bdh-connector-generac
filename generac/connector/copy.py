@@ -183,6 +183,17 @@ def exercise_unconfirmed_text(due, tz, now):
 
 
 EXERCISE_UNSCHEDULED = "No exercise schedule is set, so it never runs its weekly test."
+EXERCISE_UNSCHEDULED_EMPTY = (f"Exercises aren't being checked: no exercise day and time is entered in {SETTINGS_PATH}. "
+                              "Use a day and a time, like Sun 12:04 PM.")
+
+
+def exercise_unscheduled_configured_text(value):
+    """Set to "Use the day and time below", with no schedule from Mobile Link and the field empty or unreadable."""
+    shown = " ".join((value or "").split())[:24]
+    if not shown:
+        return EXERCISE_UNSCHEDULED_EMPTY
+    return (f"Exercises aren't being checked: the exercise day and time in {SETTINGS_PATH} (\"{shown}\") "
+            "can't be read. Use a day and a time, like Sun 12:04 PM.")
 
 
 def login_text(reason, retry_at=None, tz=None, now=None):
@@ -202,40 +213,41 @@ def login_text(reason, retry_at=None, tz=None, now=None):
 HOWTO_FAULT = ("Clear a generator fault", (
     "Read the fault name on the generator's controller screen.",
     "Fix the cause, or call the Generac dealer if it isn't something simple like low oil.",
-    "Clear the alarm on the controller as the manual describes.",
-    "Press AUTO and check the screen shows it's ready.",
+    "Clear the alarm on the controller: press OFF, then ENTER.",
+    "Press AUTO and check the screen shows Ready to Run.",
 ))
 HOWTO_BATTERY = ("Check the starting battery", (
     "Check the generator has utility power: its battery charger runs from it.",
-    "Check the battery terminals are tight and clean.",
-    "If the battery stays low, have the Generac dealer replace it.",
+    "On the controller, open the BATTERY menu. It shows Good, Inspect Battery or Check Battery.",
+    "If it shows Check Battery, have the Generac dealer replace the battery. Otherwise, call the dealer.",
 ))
 HOWTO_WARNING = ("Check a generator warning", (
     "Read the warning on the generator's controller screen or in the Mobile Link app.",
-    "If it doesn't clear by itself, book a visit with the Generac dealer.",
+    "Unless you know how to fix and clear it, book a visit with the Generac dealer.",
 ))
 HOWTO_OUTAGE = ("Get the generator running during an outage", (
     "At the generator, read the controller screen.",
-    "If it shows a fault, call the Generac dealer. Don't keep restarting it.",
+    "If it shows a fault, call the Generac dealer.",
     "If it's switched off, press AUTO. It starts by itself while the power is out.",
     "If it shows a low battery or charger warning, call the Generac dealer.",
 ))
 HOWTO_AUTO = ("Put the generator back in AUTO", (
-    "At the generator, open the cover over the controller.",
+    "At the generator, lift the viewing window over the controller.",
     "Press AUTO.",
-    "Check the screen shows it's ready.",
+    "Check the screen shows Ready to Run.",
 ))
 HOWTO_SERVICE = ("Book the generator's service", (
     "Book the yearly service with the Generac dealer.",
-    "The dealer clears the service reminder on the controller.",
+    "After the service, the reminder is cleared by pressing ENTER on the controller.",
 ))
 HOWTO_ONLINE = ("Get the generator back online", (
     "Check the generator has power and its network cable is plugged in.",
     "Open the Mobile Link app: if it also shows the generator disconnected, the generator has lost its internet link.",
 ))
 HOWTO_EXERCISE = ("Check the exercise schedule", (
-    "On the generator's controller, check it's in AUTO.",
-    "Check the controller's date, time and exercise day. They can reset after a battery change.",
+    "On the generator's controller, check it's in AUTO: it only exercises in AUTO.",
+    "Check the controller's date, time and exercise day. It asks for the date and time again after its battery "
+    "is disconnected.",
     "In the Mobile Link app, check the exercise schedule and the event history.",
 ))
 HOWTO_SIGNIN = ("Fix the Mobile Link sign-in", (

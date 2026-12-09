@@ -152,6 +152,59 @@ class ExerciseTests(_ExerciseRig):
         self.run_for(600)
         self.assertEqual(self.active()["exercise_unscheduled"]["severity"], ap.CHECK)
 
+
+class ConfiguredButUnreadableTests(_ExerciseRig):
+    """UX: no silent failure when "Use the day and time below" is chosen but the field can't be used."""
+
+    def configured(self, text):
+        self.cloud.schedule_status = 404
+        self.settings.update(exercise_mode="configured", exercise_schedule=text)
+        self.connect()
+        self.run_for(600)
+
+    def test_an_unreadable_day_and_time_is_a_check_quoting_it(self):
+        self.configured("Sunday  noon")
+        s = self.active()["exercise_unscheduled"]
+        self.assertEqual(s["severity"], ap.CHECK)
+        self.assertEqual(s["text"], "Exercises aren't being checked: the exercise day and time in Settings → Apps → "
+                                    "Generac (\"Sunday noon\") can't be read. Use a day and a time, like Sun 12:04 PM.")
+        self.assertEqual(s["guest_text"], "The backup generator needs a check. Nothing for you to do.")
+
+    def test_an_empty_day_and_time_is_a_check(self):
+        self.configured("")
+        s = self.active()["exercise_unscheduled"]
+        self.assertEqual(s["text"], "Exercises aren't being checked: no exercise day and time is entered in "
+                                    "Settings → Apps → Generac. Use a day and a time, like Sun 12:04 PM.")
+        self.assertEqual(s["guest_text"], "The backup generator needs a check. Nothing for you to do.")
+
+    def test_a_long_value_is_cut_to_24_characters(self):
+        self.configured("every sunday around lunchtime please")
+        self.assertIn('("every sunday around lunc")', self.active()["exercise_unscheduled"]["text"])
+
+    def test_fixing_the_field_clears_it(self):
+        self.configured("Sunday noon")
+        self.assertIn("exercise_unscheduled", self.active())
+        self.settings["exercise_schedule"] = "Sun 12:04 PM"
+        self.run_for(600)
+        self.assertNotIn("exercise_unscheduled", self.active())
+
+    def test_a_readable_value_is_no_check(self):
+        self.configured("Sun 12:04 PM")
+        self.assertNotIn("exercise_unscheduled", self.active())
+
+    def test_the_vendor_schedule_wins_over_an_unreadable_field(self):
+        self.settings.update(exercise_mode="configured", exercise_schedule="Sunday noon")
+        self.connect()
+        self.run_for(600)
+        self.assertNotIn("exercise_unscheduled", self.active())
+
+    def test_dont_check_exercises_is_no_check(self):
+        self.cloud.schedule_status = 404
+        self.settings.update(exercise_mode="unavailable", exercise_schedule="Sunday noon")
+        self.connect()
+        self.run_for(600)
+        self.assertNotIn("exercise_unscheduled", self.active())
+
     def test_an_exercise_before_the_first_read_is_never_judged(self):
         self.clock.t = SUNDAY + 3 * 3600
         self.conn = self.make()
@@ -239,6 +292,77 @@ class ExerciseEvidenceTests(_ExerciseRig):
         self.until(week3 + 4 * 3600)
         self.assertEqual(self.occ(week3)["result"], "missed")
         self.assertEqual(self.active()["exercise_missed"]["severity"], ap.CHECK)
+
+    def test_a_disconnected_start_is_not_ok(self):
+        """A 9-minute run seen connected for only its last 4 minutes: the start is a stale status."""
+        self.cloud.history_status = 500
+        self.connect()
+        self.cloud.at(SUNDAY, isConnected=False, apparatusStatus=3, statusLabel="Exercising")
+        self.cloud.at(SUNDAY + 5 * MIN, isConnected=True)
+        self.cloud.at(SUNDAY + 9 * MIN, apparatusStatus=1, statusLabel="Ready to run")
+        self.until(SUNDAY + 8 * 3600)
+        self.assertNotEqual(self.occ()["result"], "ok")
+        self.assertEqual(self.phone.keys("exercise:"), [])
+        self.assertEqual(self.ok_events(), [])
+
+    def test_a_disconnected_first_read_cant_start_the_run(self):
+        """Watched connected from one minute in: the first, disconnected "exercising" read isn't the start."""
+        self.cloud.history_status = 500
+        self.connect()
+        self.cloud.at(SUNDAY, isConnected=False, apparatusStatus=3, statusLabel="Exercising")
+        self.cloud.at(SUNDAY + 1 * MIN, isConnected=True)
+        self.cloud.at(SUNDAY + 9 * MIN, apparatusStatus=1, statusLabel="Ready to run")
+        self.until(SUNDAY + 8 * 3600)
+        self.assertNotEqual(self.occ()["result"], "ok")
+        self.assertEqual(self.ok_events(), [])
+
+    def _unknown_all_window(self, code):
+        """Connected all through the window, but the status was ``code``."""
+        self.cloud.history_status = 500
+        self.connect()
+        self.cloud.at(SUNDAY - 20 * MIN, apparatusStatus=code, statusLabel="")
+        self.cloud.at(SUNDAY + 3 * 3600, apparatusStatus=1, statusLabel="Ready to run")
+        self.until(SUNDAY + 8 * 3600)
+        self.assertEqual(self.occ()["result"], "unconfirmed")
+        self.assertNotIn("exercise_missed", self.active())
+
+    def test_unknown_status_reads_never_prove_a_miss(self):
+        self._unknown_all_window(0)  # Mobile Link's own "Unknown"
+
+    def test_unrecognised_status_reads_never_prove_a_miss(self):
+        self._unknown_all_window(99)  # a code it hasn't used before: parsed as no status
+
+    def test_an_unknown_status_mid_run_cant_fill_the_duration(self):
+        """Connected throughout, but Mobile Link said "Unknown" for the middle of the run."""
+        self.cloud.history_status = 500
+        self.connect()
+        self.cloud.at(SUNDAY, apparatusStatus=3, statusLabel="Exercising")
+        self.cloud.at(SUNDAY + 2 * MIN, apparatusStatus=0, statusLabel="")
+        self.cloud.at(SUNDAY + 7 * MIN, apparatusStatus=3, statusLabel="Exercising")
+        self.cloud.at(SUNDAY + 9 * MIN, apparatusStatus=1, statusLabel="Ready to run")
+        self.until(SUNDAY + 8 * 3600)
+        self.assertNotEqual(self.occ()["result"], "ok")
+        self.assertEqual(self.ok_events(), [])
+
+    def test_a_stale_status_across_a_link_gap_cant_fill_the_duration(self):
+        """Connected at the start and the end, but the middle of the run was never seen."""
+        self.cloud.history_status = 500
+        self.connect()
+        self.cloud.at(SUNDAY, apparatusStatus=3, statusLabel="Exercising")
+        self.cloud.at(SUNDAY + 2 * MIN, isConnected=False)
+        self.cloud.at(SUNDAY + 7 * MIN, isConnected=True)
+        self.cloud.at(SUNDAY + 9 * MIN, apparatusStatus=1, statusLabel="Ready to run")
+        self.until(SUNDAY + 8 * 3600)
+        self.assertNotEqual(self.occ()["result"], "ok")
+        self.assertEqual(self.phone.keys("exercise:"), [])
+
+    def test_the_same_run_watched_throughout_is_ok(self):
+        self.cloud.history_status = 500
+        self.connect()
+        self.cloud.at(SUNDAY, apparatusStatus=3, statusLabel="Exercising")
+        self.cloud.at(SUNDAY + 9 * MIN, apparatusStatus=1, statusLabel="Ready to run")
+        self.until(SUNDAY + 8 * 3600)
+        self.assertEqual(self.occ()["result"], "ok")
 
 
 class ParseTests(unittest.TestCase):

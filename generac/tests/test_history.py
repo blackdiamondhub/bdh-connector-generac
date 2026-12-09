@@ -56,8 +56,10 @@ class HistoryCoverageTests(Rig):
         self.run_for(SUNDAY + 5 * H - self.clock.t)
         return self.conn.state["exercise"]["occ"][str(int(SUNDAY))]["result"]
 
-    def test_a_valid_empty_history_proves_the_miss(self):
-        self.assertEqual(self.result(), "missed")
+    def test_a_valid_empty_history_after_a_blackout_proves_nothing(self):
+        # History alone can't tell "didn't run" from "not recorded": a miss needs connected reads.
+        self.assertEqual(self.result(), "unconfirmed")
+        self.assertNotIn("exercise_missed", self.active())
 
     def test_an_unknown_envelope_proves_nothing(self):
         self.cloud.history_shape = lambda entries: {"items": entries}
@@ -71,16 +73,35 @@ class HistoryCoverageTests(Rig):
         self.cloud.history_shape = lambda entries: {"statusHistory": [{"type": 1, "eventOccurred": None}]}
         self.assertEqual(self.result(), "unconfirmed")
 
-    def _ready_entries(self):
-        for i in range(25):  # one a minute, D-10 min to D+14 min: two pages of 20
-            self.cloud.add_history(SUNDAY - 10 * MIN + i * MIN, 1, "Ready to run")
+    def _entries(self):
+        # The exercise, then 22 newer rows: the run is on the second page of 20.
+        self.cloud.add_history(SUNDAY, 3, "Exercising")
+        self.cloud.add_history(SUNDAY + 12 * MIN, 1, "Ready to run")
+        for i in range(22):
+            self.cloud.add_history(SUNDAY + 20 * MIN + i * MIN, 1, "Ready to run")
 
-    def test_two_good_pages_prove_the_miss(self):
-        self._ready_entries()
-        self.assertEqual(self.result(), "missed")
+    def test_the_run_on_the_second_page_is_found(self):
+        self._entries()
+        self.assertEqual(self.result(), "ok")
         self.assertGreaterEqual(self.cloud.calls.count("history"), 2)
 
     def test_a_bad_second_page_proves_nothing(self):
-        self._ready_entries()
+        self._entries()
         self.cloud.history_shape = lambda e: {"statusHistory": e} if len(e) == 20 else {"statusHistory": "x"}
         self.assertEqual(self.result(), "unconfirmed")
+
+
+class UnclassifiedHistoryTests(Rig):
+    """Connected reads all through the window, but a history row there has no status the hub can read."""
+
+    def test_a_row_without_a_type_is_not_a_miss(self):
+        self.connect()
+        self.cloud.add_history(SUNDAY + 2 * MIN, None, "")
+        self.run_for(SUNDAY + 5 * H - self.clock.t)
+        self.assertEqual(self.conn.state["exercise"]["occ"][str(int(SUNDAY))]["result"], "unconfirmed")
+        self.assertNotIn("exercise_missed", self.active())
+
+    def test_without_such_a_row_it_is_a_miss(self):
+        self.connect()
+        self.run_for(SUNDAY + 5 * H - self.clock.t)
+        self.assertEqual(self.conn.state["exercise"]["occ"][str(int(SUNDAY))]["result"], "missed")

@@ -657,6 +657,8 @@ def login(transport, email_addr, password, key, now=None):
                               headers={"User-Agent": USER_AGENT_WEB, "Accept": "text/html,*/*"})
         target = _location(resp, "resume")
         if target is None:
+            if resp.status_code == 429:
+                raise Blocked(429, "rate limited", _retry_after(resp))
             if resp.status_code >= 500:
                 raise Unavailable(resp.status_code)
             raise UnexpectedAuthFlow(resp.status_code, "resume")

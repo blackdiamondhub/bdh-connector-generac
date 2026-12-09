@@ -77,14 +77,16 @@ class Vault:
         self.secrets.delete(name, app=APP)
 
     def email(self):
+        """The saved email, asked of the hub now: a cached value could belong to the previous account."""
         try:
             if self._settings is not None:
                 value = self._settings("email")
             else:
-                from bdh_sdk.settings import app_setting
+                from bdh_sdk import settings as sdk_settings
 
-                value = app_setting(APP, "email", "")
-        except Exception as exc:  # noqa: BLE001
+                with sdk_settings.strict():
+                    value = sdk_settings.app_setting(APP, "email", "")
+        except Exception as exc:  # noqa: BLE001 - includes SettingsUnavailable: no I/O this pass
             raise VaultError(type(exc).__name__) from None
         return (value or "").strip() or None
 

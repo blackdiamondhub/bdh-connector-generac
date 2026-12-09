@@ -33,6 +33,7 @@ HOT = (5 * MIN, 30 * MIN)  # 1-min cadence over [D - 5, D + 30]
 SLOW_STEP = 5 * MIN
 BAND_UNVERIFIED = (8, 20)
 KEEP_READS = 400
+UNKNOWN = (None, 0)  # no status, or Mobile Link's own "Unknown"
 KEEP_HISTORY = 500
 KEEP_OCC = 12
 UNCONFIRMED_RUN = 3
@@ -151,6 +152,7 @@ class Exercise:
         self.s.setdefault("history", [])
         self.s.setdefault("reads", [])
         self.mode = mode
+        self.configured_text = configured or ""
         self.configured = parse_configured(configured, tz) if mode == "configured" else None
         self._said_unavailable = False
 
@@ -277,16 +279,20 @@ class Exercise:
         only when the read just before it is a connected "exercising" read at most STEP earlier.
         """
         reads = self.s["reads"]
-        for i, (t, st, _) in enumerate(reads):
-            if st == 3 and any(a <= t <= b for a, b in self._windows(o)):
+        for i, (t, st, c) in enumerate(reads):
+            # The start is a connected "exercising" read: a disconnected one may be a stale status.
+            if st == 3 and c and any(a <= t <= b for a, b in self._windows(o)):
                 prev = reads[i - 1] if i else None
                 lo = prev[0] if prev and prev[1] not in (3, None) and prev[2] and t - prev[0] <= STEP else None
+                steady = True  # connected reads with a known status, at most STEP apart, from start to end
                 for j in range(i + 1, len(reads)):
                     b = reads[j]
+                    a = reads[j - 1]
+                    if not b[2] or b[1] in UNKNOWN or b[0] - a[0] > STEP:
+                        steady = False
                     if b[1] == 3 or not (b[2] and b[1] in END_STATUSES):
                         continue
-                    a = reads[j - 1]
-                    if b[0] - a[0] <= STEP and a[1] == 3 and a[2]:
+                    if steady and a[1] == 3 and a[2]:
                         return lo, t, a[0], b[0], b[1]
                     return lo, t, None, None, b[1]
                 return lo, t, None, None, None
@@ -331,19 +337,16 @@ class Exercise:
                         return True
         return False
 
-    def _h_covered(self, o):
-        cov = self.s.get("hist_cov")
-        return bool(cov) and cov["read_at"] >= o["due"] + LATE and cov["back_to"] <= o["due"] - EARLY
-
     def _p_covered(self, o):
+        """Connected reads with a known status from D - EARLY to D + LATE, no gap a run could hide in."""
         d = o["due"]
-        reads = [r for r in self.s["reads"] if d - HOT[0] - STEP <= r[0] <= d + LATE + SLOW_STEP]
-        if not reads or reads[0][0] > d - HOT[0] or reads[-1][0] < d + LATE:
+        reads = [r for r in self.s["reads"] if d - EARLY - SLOW_STEP <= r[0] <= d + LATE + SLOW_STEP]
+        if not reads or reads[0][0] > d - EARLY or reads[-1][0] < d + LATE:
             return False
-        if not all(r[2] for r in reads if d - EARLY <= r[0] <= d + LATE):
+        if not all(r[2] and r[1] not in UNKNOWN for r in reads if d - EARLY <= r[0] <= d + LATE):
             return False
         for a, b in zip(reads, reads[1:]):
-            limit = STEP if a[0] < d + HOT[1] else SLOW_STEP
+            limit = STEP if d - HOT[0] <= a[0] < d + HOT[1] else SLOW_STEP
             if b[0] - a[0] > limit:
                 return False
         return True
@@ -351,6 +354,11 @@ class Exercise:
     def _disconnected(self, o):
         d = o["due"]
         return any(not c for t, _, c in self.s["reads"] if d - EARLY <= t <= d + LATE)
+
+    def _unclassified(self, o):
+        """A history row in the window whose status can't be read: it might be the exercise."""
+        return any(st is None and any(a <= at <= b for a, b in self._windows(o))
+                   for at, st, _ in self.s["history"])
 
     def _band(self):
         return BAND_UNVERIFIED
@@ -409,11 +417,14 @@ class Exercise:
         if s is not None and s.interval == 1 and self.s.get("anchor") is None:
             # Bi-weekly with no exercise seen yet: we can't tell the on-weeks, so a quiet week is no miss.
             return "historical", None, None, None
-        covered = self._h_covered(o) or self._p_covered(o)
-        if covered and not self._disconnected(o):
+        # A miss needs affirmative evidence: connected reads with a known status all through the
+        # window, and no history row there the hub can't classify. History alone never proves one
+        # (an empty or short page can't tell "didn't run" from "not recorded").
+        covered = self._p_covered(o)
+        if covered and not self._disconnected(o) and not self._unclassified(o):
             return "missed", None, None, None
         if now < d + LATE + 3600 and not covered:
-            # Give the hourly history read one chance to cover the window before giving up.
+            # Give the hourly history read one chance to find the run before giving up.
             return "pending", None, None, None
         return "unconfirmed", None, None, "coverage"
 
@@ -487,8 +498,15 @@ class Exercise:
         vendor = self.vendor
         if vendor is not None:
             out["exercise_unscheduled"] = (make("exercise_unscheduled", ap.CHECK, words.EXERCISE_UNSCHEDULED,
-                                                words.GUEST_QUIET, words.HOWTO_EXERCISE)
+                                                words.GUEST_CHECK, words.HOWTO_EXERCISE)
                                            if not vendor.is_set else clear("exercise_unscheduled"))
+        elif self.mode == "configured" and self.configured is None and self.s.get("schedule_tried"):
+            # Never a silent failure: the admin chose the day and time below, but it's empty or unreadable.
+            out["exercise_unscheduled"] = make("exercise_unscheduled", ap.CHECK,
+                                               words.exercise_unscheduled_configured_text(self.configured_text),
+                                               words.GUEST_CHECK, words.HOWTO_EXERCISE)
+        else:
+            out["exercise_unscheduled"] = clear("exercise_unscheduled")
         if self.schedule() is None or not self.schedule().is_set:
             for code in ("exercise_missed", "exercise_failed", "exercise_unconfirmed"):
                 out[code] = clear(code)

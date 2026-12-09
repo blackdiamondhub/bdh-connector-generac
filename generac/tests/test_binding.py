@@ -108,6 +108,17 @@ class BindingTests(Rig):
         self.assertEqual(self.phone.sent, [])
         self.assertEqual(self.conn.state["notes"]["outbox"], [])
 
+    def test_sample_ids_never_collide_with_live_ones(self):
+        self.mark = len(self.hub.reports)
+        self.assertIn(("generac", "100001"), self.hub.proposals)  # live: the vendor's id as is
+        self.settings["vendor"] = "sample"
+        self.run_for(H)
+        self.assertIn(("generac", "sample-100001"), self.hub.proposals)
+        self.assertEqual(self.after_all(self.key), [])  # the made-up generator never reports under the real key
+
+    def after_all(self, key):
+        return [r for r in self.hub.reports[self.mark:] if r.get("key") == key]
+
     def test_switching_to_sample_data_and_back_resets_the_binding(self):
         self.mark = len(self.hub.reports)
         self.settings["vendor"] = "sample"
@@ -126,3 +137,67 @@ class BindingTests(Rig):
         self.run_for(900)
         sent = self.after(self.key)
         self.assertTrue(sent)  # listed again under the live source and still connected
+
+    # -- follow-up review: the binding fails closed --------------------------------------------
+
+    def test_a_vault_outage_holds_queued_notes(self):
+        """The queued note goes out only after the saved credentials are read again this pass."""
+        self.assertTrue(self.conn.state["notes"]["outbox"])
+        self.vault.fail = True
+        self.phone.up = True
+        self.mark = len(self.hub.reports)
+        self.run_for(H)
+        self.assertEqual(self.phone.sent, [])
+        self.assertEqual(self.after(), [])
+        self.assertTrue(self.conn.state["notes"]["outbox"])  # kept, not dropped
+        self.vault.fail = False
+        self.run_for(600)
+        self.assertEqual(self.conn.state["notes"]["outbox"], [])
+
+    def test_details_for_another_generator_are_never_reported_under_the_cached_key(self):
+        self.mark = len(self.hub.reports)
+        # The listing still says 100001, but the details answer is another generator's, Ready with a weak battery.
+        self.cloud.at(self.clock.t, apparatusId=100003, apparatusStatus=1, statusLabel="Ready to run",
+                      alarmEcodeLabel=None, battery=11.0)
+        self.run_for(2 * H)
+        self.assertEqual(self.after(), [])
+        self.assertIn("fault", self.active())  # the old generator's fault isn't cleared by another's Ready
+        self.assertNotIn("battery_low", self.active())
+
+
+class StrictEmailTests(Rig):
+    """The email that names the account is asked of the hub now, never taken from a settings cache."""
+
+    class Store:
+        def __init__(self, fresh):
+            self._fresh = fresh
+
+        def __call__(self, app_id, key):
+            if key != "email":
+                raise KeyError(key)
+            return "old@example.invalid"  # what a cache would still say
+
+        def fresh(self, app_id, key, deadline=None):
+            if key != "email":
+                raise KeyError(key)
+            if isinstance(self._fresh, Exception):
+                raise self._fresh
+            return self._fresh
+
+    def vault_email(self, store):
+        from bdh_sdk import settings as sdk_settings
+
+        from generac.connector import session
+
+        sdk_settings.set_store(store)
+        self.addCleanup(sdk_settings.set_store, None)
+        return session.Vault(secrets_module=object()).email()
+
+    def test_the_email_is_read_fresh(self):
+        self.assertEqual(self.vault_email(self.Store("new@example.invalid")), "new@example.invalid")
+
+    def test_an_unreachable_store_is_a_vault_error_not_the_cached_email(self):
+        from generac.connector import session
+
+        with self.assertRaises(session.VaultError):
+            self.vault_email(self.Store(OSError("hub down")))

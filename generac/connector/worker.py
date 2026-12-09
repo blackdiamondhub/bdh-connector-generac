@@ -124,6 +124,7 @@ class Connector:
         self.fails = 0
         self.process_first_read = None
         self.prev_read = None  # (t, status) of the previous valid read
+        self._creds_current = False  # the credentials were read and matched this pass
 
     # -- setup -------------------------------------------------------------------------------------
 
@@ -221,6 +222,9 @@ class Connector:
         return None
 
     def _step_main(self, now):
+        # Nothing leaves this pass (signals, reports, events, queued notes) until the saved
+        # credentials have been read afresh and matched to the binding's account.
+        self._creds_current = False
         chk = self.gate.check(now)
         epoch = self.gate.epoch
         if chk.fenced or (self.state.get("epoch") and epoch != self.state.get("epoch")):
@@ -234,6 +238,7 @@ class Connector:
         if chk.status == "absent":
             log.info("no Mobile Link email and password saved yet")
             return IDLE_S
+        self._creds_current = True
         if chk.status in ("blocked", "wait"):
             self._signin_problem(now)
             return IDLE_S if chk.status == "blocked" else max(5.0, min(IDLE_S, self._login_wait(now)))
@@ -293,7 +298,7 @@ class Connector:
         """The appliance key, only while it is bound to the generator listed under the current account."""
         b, listed = self.state.get("bound"), self.state.get("listed")
         cur = self._binding()
-        if not self.key or not b or not listed or not cur["epoch"]:
+        if not self._creds_current or not self.key or not b or not listed or not cur["epoch"]:
             return None
         if any(b.get(k) != cur[k] or listed.get(k) != cur[k] for k in cur) or b.get("id") != listed.get("id"):
             return None
@@ -387,7 +392,9 @@ class Connector:
         if self._live_key() and now < self.next_register:
             return self.key
         name = (app.get("name") or d.name or "Generator")[:80]
-        reg = ap.register(str(d.apparatus_id), contract.BASE, name, identity=reads.identity(d), extends=contract.ID)
+        # Sample ids carry a prefix, so a made-up generator can never take a real one's appliance record.
+        local_id = f"sample-{d.apparatus_id}" if self.vendor_kind == "sample" else str(d.apparatus_id)
+        reg = ap.register(local_id, contract.BASE, name, identity=reads.identity(d), extends=contract.ID)
         self.next_register = now + (REGISTER_S if reg.status == "connected" else 60)
         self.key = reg.key if reg.status == "connected" else None
         if self.key and d.apparatus_id == (self.state.get("listed") or {}).get("id"):
@@ -424,6 +431,12 @@ class Connector:
             self.fails += 1
             return RETRY_S[min(self.fails - 1, len(RETRY_S) - 1)] if self.fails <= len(RETRY_S) else self._cadence(now)
         d = client.parse_details(raw, app["id"])
+        if d is not None and d.apparatus_id != app["id"]:
+            # Another generator's details: never reported under this one's key. List again.
+            client.log_once("details-id", "Mobile Link sent details for a different generator; ignored")
+            self.state["due"]["list"] = 0
+            self.fails += 1
+            return RETRY_S[min(self.fails - 1, len(RETRY_S) - 1)]
         if d is None or reads.online_of(d) is None:
             client.log_once("bad-details", "Mobile Link sent a details answer the hub can't read")
             self.fails += 1
@@ -583,6 +596,8 @@ class Connector:
         ex = self.exercise
         if now >= due.get("schedule", 0) and self._budget_ok(deadline) and self._route_on("schedule", now):
             ok, raw = self._call("schedule", lambda: self.api.schedule(app["id"]), now)
+            if ok or raw != "rate":
+                ex.s["schedule_tried"] = True  # Mobile Link was asked: "no schedule from it" now means something
             if ok:
                 due["schedule"] = now + SCHEDULE_S
                 sched = client.parse_schedule(raw)

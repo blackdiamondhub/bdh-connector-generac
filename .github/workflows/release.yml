@@ -8,20 +8,16 @@ on:
 jobs:
   manual-gate:
     # Release gate (plan §8.1): the how-tos and the urgent battery/charger warning match must be
-    # checked against the controller owner's manual first. While knowledge/manual-refs.md still says
-    # "Status: pending" nothing is published. generac/tests/test_release_gate.py pins this job.
+    # checked against the controller owner's manual first. scripts/manual-gate.sh fails unless
+    # knowledge/manual-refs.md exists and carries the explicit verified marker.
+    # generac/tests/test_release_gate.py pins this job and the script.
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - name: Owner's manual references are filled in
-        run: |
-          refs=generac/connector/knowledge/manual-refs.md
-          if grep -qi 'Status: pending' "$refs"; then
-            echo "::error file=$refs::Owner's manual references are pending; fill them in before releasing."
-            exit 1
-          fi
+      - name: Owner's manual references are verified
+        run: sh scripts/manual-gate.sh generac/connector/knowledge/manual-refs.md
 
   release:
     needs: manual-gate
