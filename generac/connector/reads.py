@@ -65,5 +65,7 @@ def values(d, exercise=None, utility_lost=None):
     return out
 
 
-def identity(d):
-    return {"brand": "Generac", "model": d.model, "serial": d.serial}
+def identity(d, listed_model=None):
+    """What the device says it is. Mobile Link's details often leave ``modelNumber`` out; the apparatus list
+    carries it, so the listed model fills in."""
+    return {"brand": "Generac", "model": d.model or listed_model, "serial": d.serial}

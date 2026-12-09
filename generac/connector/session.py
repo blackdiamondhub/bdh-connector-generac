@@ -328,6 +328,9 @@ class AuthGate:
             self.state["next_login_at"] = now + LOGIN_BACKOFF_S[0]
             self.state.pop("session_unsaved", None)
             self._write_session(record)
+            # The epoch and the backoff must survive a restart even when the session is only in memory
+            # (sample mode's vault): otherwise a restart looks like an account change and drops the binding.
+            self._save()
             if self.block is not None or self.state.get("blocked_reason"):
                 self._clear_block()  # also a stale block left by credentials that were since replaced
             log.info("signed in to Mobile Link")

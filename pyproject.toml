@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bdh-connector-generac"
-version = "0.1.0b3"
+version = "0.1.0b4"
 description = "BlackDiamondHub connector: a Generac standby generator through Mobile Link (read-only)"
 readme = "README.md"
 requires-python = ">=3.11"

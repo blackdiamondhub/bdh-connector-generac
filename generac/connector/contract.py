@@ -31,8 +31,8 @@ S_PASSWORD = ("Mobile Link password",
               "every 3 months. After saving, the generator appears in Settings → Connectors within a few minutes. "
               "If sign-in fails, you get a phone notification saying why.")
 S_LOW_BATTERY = ("Starting battery low below",
-                 "Checked only while the generator is on standby. A healthy battery reads about 12.6–12.8 V at rest, "
-                 "higher while charging after a run.")
+                 "Checked only while the generator is on standby. With utility power on, the charger keeps a healthy "
+                 "battery at about 13–14.7 V; with the charger off it reads about 12.6–12.8 V.")
 LOW_BATTERY_CHOICES = (("11.8", "11.8 V"), ("12.0", "12.0 V"), ("12.2", "12.2 V"), ("12.4", "12.4 V"))
 S_NOT_HEARD = ("Alert if it hasn't checked in for", "It normally checks in once a day.")
 NOT_HEARD_CHOICES = (("36", "36 hours"), ("48", "48 hours"), ("72", "72 hours"))

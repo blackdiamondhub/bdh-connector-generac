@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.0b4
+
+- The appliance is proposed as "Generator", or "Generator (<Mobile Link name>)" when the
+  account has several generators. Mobile Link's own name (often the site's) is never the
+  name on its own. The hub keeps the name an appliance was connected with; this only
+  changes new proposals.
+- The model is reported: Mobile Link's details leave it out, so the apparatus list's model
+  fills in. Like the name, the hub takes it when the generator is connected.
+- Settings: the battery help now gives both voltage ranges, on charge (about 13–14.7 V)
+  and with the charger off (about 12.6–12.8 V).
+- Sample data: a restart no longer looks like a new account. The sign-in now saves its
+  account marker, so the connection, readings and exercise history survive a restart.
 ## 0.1.0b3
 
 Fix: the exercise time from Mobile Link was read as UTC.

@@ -63,4 +63,10 @@ later control, with its own plan).
   19:04 UTC: that was Home Assistant's polling, not the start.)
 - Battery: 12.6–12.8 V resting, 13.6–14.7 V on charge after a run, 10.4 V
   once at crank. Hence the 12.2 V default and the "two distinct reports while
-  Ready, an hour after a run" rule.
+  Ready, an hour after a run" rule. (The 12.6–12.8 V resting figure is the
+  standard for a 12 V lead-acid battery, not a measurement here.)
+- Model: the details response carries `serialNumber` but no `modelNumber`; the
+  apparatus list has it (Home Assistant's model sensor reads the list). The
+  connector takes the details' model when present, else the listed one.
+- Name: Mobile Link's generator name is the site's, so the connector never uses
+  it alone as the appliance name (ux-copy §0).

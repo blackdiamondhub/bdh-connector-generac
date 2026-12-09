@@ -133,8 +133,9 @@ class SettingsCopyPinTests(unittest.TestCase):
                      "about every 3 months. After saving, the generator appears in Settings → Connectors within a "
                      "few minutes. If sign-in fails, you get a phone notification saying why."),
         "low_battery_v": ("Starting battery low below",
-                          "Checked only while the generator is on standby. A healthy battery reads about "
-                          "12.6–12.8 V at rest, higher while charging after a run."),
+                          "Checked only while the generator is on standby. With utility power on, the charger "
+                          "keeps a healthy battery at about 13–14.7 V; with the charger off it reads about "
+                          "12.6–12.8 V."),
         "not_heard_h": ("Alert if it hasn't checked in for", "It normally checks in once a day."),
         "confirm_exercise": ("Confirm each exercise",
                              "Sends a quiet phone notification a few minutes after each exercise that finishes "
@@ -204,4 +205,11 @@ class SettingsCopyPinTests(unittest.TestCase):
             for text in (s.label, s.help):
                 self.assertNotIn("Power is out", text)
                 self.assertNotIn("Power back on", text)
-                self.assertNotRegex(text.lower(), r"\b(outage|utility)\b")
+                self.assertNotRegex(text.lower(), r"\boutage")
+                # "With utility power on" (battery help, UX §D) only says when the
+                # charger runs; utility power must never be tied to going out,
+                # coming back or being alerted on.
+                self.assertNotRegex(
+                    text.lower(),
+                    r"\butility\b[^.;]*\b(out|off|fail\w*|loss|lost|down|back|restor\w*"
+                    r"|alert\w*|notif\w*|tells?|knows?)\b")

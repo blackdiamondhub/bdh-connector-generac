@@ -336,5 +336,80 @@ class OptionalRouteTests(Rig):
         self.assertGreater(self.cloud.calls.count("history"), 0)
 
 
+class NamingTests(Rig):
+    """ux-copy §0: the appliance is "Generator"; with several generators on the account, "Generator (<Mobile
+    Link name>)". Mobile Link's own name (often the site's) is never the appliance name on its own."""
+
+    def proposal(self, local_id="100001"):
+        self.run_for(1)
+        return self.hub.proposals[("generac", local_id)]
+
+    def add_generator(self, name="Workshop", aid=100005):
+        self.cloud.listing.append({"apparatusId": aid, "name": name, "serialNumber": f"TESTSERIAL{aid}",
+                                   "modelNumber": "TEST-MODEL-2", "type": 0})
+
+    def one(self, ml_name):
+        self.cloud.listing[0]["name"] = ml_name
+        self.cloud.details["name"] = ml_name
+        self.assertEqual(self.proposal()["name"], "Generator")
+
+    def test_one_generator_is_named_generator_not_the_mobile_link_name(self):
+        self.one("Test Generator")
+
+    def test_a_site_named_generator_is_still_generator(self):
+        self.one("The Ski Lodge")
+
+    def test_one_generator_with_no_mobile_link_name_is_generator(self):
+        self.one(None)
+
+    def test_several_generators_add_the_mobile_link_name(self):
+        self.add_generator()
+        self.assertEqual(self.proposal()["name"], "Generator (Test Generator)")
+
+    def test_several_generators_without_a_usable_name_fall_back_to_generator(self):
+        self.add_generator()
+        self.cloud.listing[0]["name"] = "   "
+        self.cloud.details["name"] = None
+        self.assertEqual(self.proposal()["name"], "Generator")
+
+    def test_a_long_mobile_link_name_fits_the_hub_limit(self):
+        self.add_generator()
+        self.cloud.listing[0]["name"] = "Lodge " * 30
+        name = self.proposal()["name"]
+        self.assertLessEqual(len(name), 80)
+        self.assertTrue(name.startswith("Generator (Lodge ") and name.endswith("…)"), name)
+
+    def test_a_listing_saved_by_an_older_build_is_read_again_before_naming(self):
+        self.add_generator()
+        self.run_for(1)
+        self.conn.state["apparatus"] = {"id": 100001, "name": "Test Generator"}  # b3's record: no count
+        self.hub.proposals.clear()
+        self.conn.next_register = 0
+        n = self.cloud.calls.count("list")
+        self.run_for(1)
+        self.assertEqual(self.cloud.calls.count("list"), n + 1)
+        self.assertEqual(self.hub.proposals[("generac", "100001")]["name"], "Generator (Test Generator)")
+
+
+class ModelTests(Rig):
+    """The model comes from Mobile Link: details when it has one, else the apparatus list."""
+
+    def test_the_listed_model_fills_in_when_details_leave_it_out(self):
+        self.cloud.details.pop("modelNumber")
+        self.run_for(1)
+        self.assertEqual(self.hub.proposals[("generac", "100001")]["identity"]["model"], "TEST-MODEL-1")
+
+    def test_a_details_model_wins_over_the_listed_one(self):
+        self.cloud.details["modelNumber"] = "TEST-MODEL-9"
+        self.run_for(1)
+        self.assertEqual(self.hub.proposals[("generac", "100001")]["identity"]["model"], "TEST-MODEL-9")
+
+    def test_no_model_anywhere_reports_none(self):
+        self.cloud.details.pop("modelNumber")
+        self.cloud.listing[0].pop("modelNumber")
+        self.run_for(1)
+        self.assertIsNone(self.hub.proposals[("generac", "100001")]["identity"].get("model"))
+
+
 if __name__ == "__main__":
     unittest.main()

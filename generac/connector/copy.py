@@ -12,6 +12,23 @@ import re
 
 SETTINGS_PATH = "Settings → Apps → Generac"
 
+# -- the appliance's default name (ux-copy §0) ------------------------------------------------------
+
+DEFAULT_NAME = "Generator"
+NAME_MAX = 80  # the hub's appliance title limit
+
+
+def appliance_name(generators, ml_name):
+    """"Generator"; "Generator (<Mobile Link name>)" when the account has several generators. Mobile Link's
+    own name (often the site's) is never the name on its own."""
+    label = re.sub(r"\s+", " ", ml_name or "").strip()
+    if generators <= 1 or not label:
+        return DEFAULT_NAME
+    room = NAME_MAX - len(DEFAULT_NAME) - 3
+    if len(label) > room:
+        label = label[:room - 1].rstrip() + "…"
+    return f"{DEFAULT_NAME} ({label})"
+
 # -- formatting (ux-copy §0) ----------------------------------------------------------------------
 
 
