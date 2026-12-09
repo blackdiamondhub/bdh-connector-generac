@@ -8,7 +8,11 @@ The generator it serves is synthetic (``knowledge/fixtures/details_ready.json``)
 apparatus 100001, model ``TEST-MODEL-1``. Its state is a script: a list of
 ``(from_epoch, {field: value})`` changes, or :meth:`FakeCloud.sample_status`
 for the ``sample`` source (Ready, plus a 12-minute exercise every Sunday at
-19:04 UTC).
+12:02 site time).
+
+Like a real controller, the fake runs its exercise at the schedule's ``timeUtc``
+read as wall time in the site zone (``tz``): despite its name, that field is
+the controller's local clock, not UTC.
 """
 
 import base64
@@ -29,9 +33,9 @@ from . import client
 FIXTURES = Path(__file__).resolve().parent / "knowledge" / "fixtures"
 SAMPLE_EMAIL = "sample@example.invalid"
 SAMPLE_PASSWORD = "sample-password-not-real"
-EXERCISE_DAY = 6  # Sunday (Python weekday)
-EXERCISE_UTC = (19, 4)
 EXERCISE_MIN = 12
+#: The sample generator's controller clock: Sundays at 12:02 site time, like the Sun Peaks unit.
+SAMPLE_WALL_TIME = "12:02"
 
 
 def fixture(name):
@@ -79,14 +83,18 @@ def _iso(ts):
 class FakeCloud:
     """Knobs are plain attributes; counters record every request by step or route."""
 
-    def __init__(self, clock=time.time, *, email=SAMPLE_EMAIL, password=SAMPLE_PASSWORD, sample=False):
+    def __init__(self, clock=time.time, *, email=SAMPLE_EMAIL, password=SAMPLE_PASSWORD, sample=False,
+                 tz=dt.timezone.utc):
         self.clock = clock
         self.email = email
         self.password = password
         self.sample = sample
+        self.tz = tz  # the site zone (a tzinfo, or a callable returning one): the controller's clock
         self.details = fixture("details_ready.json")
         self.listing = fixture("apparatus_list.json")
         self.schedule = fixture("exercise_schedule.json")
+        if sample:
+            self.schedule["timeUtc"] = SAMPLE_WALL_TIME
         self.history = []  # newest first, raw entries
         self.script = []  # (from_epoch, {field: value}) applied in order
         # Knobs.
@@ -157,29 +165,40 @@ class FakeCloud:
                 return
         d.setdefault("properties", []).append({"name": str(code), "value": value, "type": code})
 
-    @staticmethod
-    def sample_status(now):
-        t = dt.datetime.fromtimestamp(now, dt.timezone.utc)
-        start = (t - dt.timedelta(days=(t.weekday() - EXERCISE_DAY) % 7)).replace(
-            hour=EXERCISE_UTC[0], minute=EXERCISE_UTC[1], second=0, microsecond=0)
-        if start > t:
-            start -= dt.timedelta(days=7)
-        if start <= t < start + dt.timedelta(minutes=EXERCISE_MIN):
+    def _zone(self):
+        return self.tz() if callable(self.tz) else self.tz
+
+    def _last_start(self, now):
+        """The latest exercise start at or before ``now``: the schedule's day and wall time on the
+        controller's clock, which is site time (so the run's UTC instant follows the site zone)."""
+        h, m = (int(x) for x in str(self.schedule.get("timeUtc", "12:02")).split(":")[:2])
+        day = (int(self.schedule.get("day", 0)) - 1) % 7  # vendor 0 = Sunday -> Python weekday 6
+        tz = self._zone()
+        local = dt.datetime.fromtimestamp(now, tz).date()
+        d = local - dt.timedelta(days=(local.weekday() - day) % 7)
+        start = dt.datetime(d.year, d.month, d.day, h, m, tzinfo=tz)
+        if start.timestamp() > now:
+            d -= dt.timedelta(days=7)
+            start = dt.datetime(d.year, d.month, d.day, h, m, tzinfo=tz)
+        return start.timestamp()
+
+    def sample_status(self, now):
+        start = self._last_start(now)
+        if start <= now < start + EXERCISE_MIN * 60:
             return {"apparatusStatus": 3, "statusLabel": "Exercising", "statusText": "Running exercise"}
         return {}
 
     def sample_history(self, now):
         out = []
-        t = dt.datetime.fromtimestamp(now, dt.timezone.utc)
-        start = (t - dt.timedelta(days=(t.weekday() - EXERCISE_DAY) % 7)).replace(
-            hour=EXERCISE_UTC[0], minute=EXERCISE_UTC[1], second=0, microsecond=0)
+        last = dt.datetime.fromtimestamp(self._last_start(now), self._zone())
         for week in range(4):
-            s = start - dt.timedelta(days=7 * week)
-            e = s + dt.timedelta(minutes=EXERCISE_MIN)
-            if e.timestamp() <= now:
-                out.append({"type": 1, "message": "Ready to run", "eventOccurred": _iso(e.timestamp())})
-            if s.timestamp() <= now:
-                out.append({"type": 3, "message": "Exercising", "eventOccurred": _iso(s.timestamp())})
+            d = last.date() - dt.timedelta(days=7 * week)
+            s = dt.datetime(d.year, d.month, d.day, last.hour, last.minute, tzinfo=self._zone()).timestamp()
+            e = s + EXERCISE_MIN * 60
+            if e <= now:
+                out.append({"type": 1, "message": "Ready to run", "eventOccurred": _iso(e)})
+            if s <= now:
+                out.append({"type": 3, "message": "Exercising", "eventOccurred": _iso(s)})
         return out
 
     def add_history(self, ts, status, message=""):

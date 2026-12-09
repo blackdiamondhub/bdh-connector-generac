@@ -52,9 +52,9 @@ S_EXERCISE_MODE = ("If Mobile Link has no exercise schedule",
 EXERCISE_MODE_CHOICES = (("unavailable", "Don't check exercises"), ("configured", "Use the day and time below"))
 S_EXERCISE_SCHEDULE = ("Exercise day and time",
                        "Only used when Mobile Link has no schedule. Enter it as the generator's controller shows it, "
-                       "in lodge time, e.g. \"Sun 12:04 PM\".")
-EXERCISE_SCHEDULE_PLACEHOLDER = "Sun 12:04 PM"
-EXERCISE_SCHEDULE_ERROR = "Use a day and a time, like Sun 12:04 PM."
+                       "in lodge time, e.g. \"Sun 12:02 PM\".")
+EXERCISE_SCHEDULE_PLACEHOLDER = "Sun 12:02 PM"
+EXERCISE_SCHEDULE_ERROR = "Use a day and a time, like Sun 12:02 PM."
 S_VENDOR = ("Data source",
             "Mobile Link for the real generator. Sample data shows a made-up generator, for trying the hub without "
             "one; don't use it at the lodge.")
@@ -70,7 +70,7 @@ def _s(key, copy, type, **kw):
     return Setting(key, copy[0], type, help=copy[1], **kw)
 
 
-# The exercise day and time is lodge-local text ("Sun 12:04 PM" or "Sun 12:04"), read by exercise.parse_local;
+# The exercise day and time is lodge-local text ("Sun 12:02 PM" or "Sun 12:02"), read by exercise.parse_local;
 # each occurrence becomes UTC on its own date. The hub builds a container app's settings from its manifest, so a
 # parse() override here would never run at save time: there is no app-side validation hook in this SDK. An
 # unreadable value means exercises aren't checked (logged once), and EXERCISE_SCHEDULE_ERROR waits for that hook.

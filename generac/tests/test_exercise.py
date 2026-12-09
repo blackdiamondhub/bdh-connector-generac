@@ -1,6 +1,8 @@
 """Weekly exercise confirmation on a fake clock (plan §4), through the worker and the fake cloud.
 
-The fake's schedule (fixtures/exercise_schedule.json) is weekly, Sunday 19:04 UTC.
+The fake's schedule (fixtures/exercise_schedule.json) is weekly, Sunday 19:04 on the controller's
+clock. Mobile Link calls that field ``timeUtc`` but it is site wall time; the rig's site zone is
+UTC, so the rig's exercise is at 19:04 UTC.
 """
 
 import datetime as dt
@@ -10,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 from bdh_sdk import appliances as ap
 
+from generac.connector import client, worker
 from generac.connector import copy as words
 from generac.connector import exercise
 
@@ -168,14 +171,14 @@ class ConfiguredButUnreadableTests(_ExerciseRig):
         s = self.active()["exercise_unscheduled"]
         self.assertEqual(s["severity"], ap.CHECK)
         self.assertEqual(s["text"], "Exercises aren't being checked: the exercise day and time in Settings → Apps → "
-                                    "Generac (\"Sunday noon\") can't be read. Use a day and a time, like Sun 12:04 PM.")
+                                    "Generac (\"Sunday noon\") can't be read. Use a day and a time, like Sun 12:02 PM.")
         self.assertEqual(s["guest_text"], "The backup generator needs a check. Nothing for you to do.")
 
     def test_an_empty_day_and_time_is_a_check(self):
         self.configured("")
         s = self.active()["exercise_unscheduled"]
         self.assertEqual(s["text"], "Exercises aren't being checked: no exercise day and time is entered in "
-                                    "Settings → Apps → Generac. Use a day and a time, like Sun 12:04 PM.")
+                                    "Settings → Apps → Generac. Use a day and a time, like Sun 12:02 PM.")
         self.assertEqual(s["guest_text"], "The backup generator needs a check. Nothing for you to do.")
 
     def test_a_long_value_is_cut_to_24_characters(self):
@@ -423,8 +426,8 @@ class ParseTests(unittest.TestCase):
         for text, shown in (("Sun 12:04", "Sun 12:04 PM"), ("sun 0:04", "Sun 12:04 AM"),
                             ("Sat 23:59", "Sat 11:59 PM"), ("mon 7:05 am", "Mon 7:05 AM")):
             self.assertEqual(exercise.format_local(*exercise.parse_local(text)), shown)
-        self.assertEqual(words.EXERCISE_SCHEDULE_PLACEHOLDER, "Sun 12:04 PM")
-        self.assertEqual(words.EXERCISE_SCHEDULE_ERROR, "Use a day and a time, like Sun 12:04 PM.")
+        self.assertEqual(words.EXERCISE_SCHEDULE_PLACEHOLDER, "Sun 12:02 PM")
+        self.assertEqual(words.EXERCISE_SCHEDULE_ERROR, "Use a day and a time, like Sun 12:02 PM.")
 
     def _round_trip(self, tz, text, start, weeks):
         s = exercise.parse_configured(text, tz)
@@ -459,6 +462,122 @@ class ParseTests(unittest.TestCase):
         got = exercise.occurrences(s, SUNDAY - 1, SUNDAY + 15 * 86400)
         self.assertEqual(got, [SUNDAY, SUNDAY + 7 * 86400, SUNDAY + 14 * 86400])
         self.assertEqual(ts(2026, 12, 13, 19, 4), SUNDAY)
+
+
+LOS_ANGELES = ZoneInfo("America/Los_Angeles")  # Mercer Island: DST ends Sun 2026-11-01, starts Sun 2026-03-08
+
+#: The Sun Peaks unit's schedule read (2026-12-09): weekly, Sunday, "timeUtc" 12:02. That's the
+#: controller's clock, not UTC: its status history shows every exercise starting 19:01-19:02 UTC.
+SP_VENDOR = {"scheduleIsSet": True, "interval": 0, "day": 0, "timeUtc": "12:02"}
+SP_HISTORY_STARTS = [ts(2026, 11, 1, 19, 1, 35), ts(2026, 11, 8, 19, 1, 39), ts(2026, 11, 15, 19, 1, 46),
+                     ts(2026, 11, 22, 19, 1, 52), ts(2026, 11, 29, 19, 1, 55), ts(2026, 12, 6, 19, 1, 54)]
+SP_DUE = ts(2026, 12, 13, 19, 2)  # Sun Dec 13, 12:02 PM MST
+
+
+class VendorWallTimeTests(unittest.TestCase):
+    """Mobile Link's ``timeUtc`` is wall time on the controller (site time); occurrences follow the site zone."""
+
+    def test_sun_peaks_schedule_matches_its_history(self):
+        s = client.parse_schedule(SP_VENDOR)
+        got = exercise.occurrences(s, ts(2026, 10, 30), ts(2026, 12, 21), tz=PHOENIX)
+        for start in SP_HISTORY_STARTS:
+            self.assertTrue(any(abs(start - d) <= 2 * MIN for d in got), dt.datetime.fromtimestamp(start, UTC))
+        self.assertIn(SP_DUE, got)
+        self.assertNotIn(ts(2026, 12, 13, 12, 2), got)  # never read as UTC (that's 5:02 AM at the lodge)
+
+    def test_sun_peaks_next_exercise_is_sunday_12_02_pm_mst(self):
+        ex = exercise.Exercise({}, tz=PHOENIX)
+        ex.set_vendor_schedule(client.parse_schedule(SP_VENDOR), ts(2026, 12, 9, 6))
+        nxt = ex.next_due(ts(2026, 12, 9, 6))
+        self.assertEqual(nxt, SP_DUE)
+        local = dt.datetime.fromtimestamp(nxt, PHOENIX)
+        self.assertEqual(local.strftime("%a %b %d"), "Sun Dec 13")
+        self.assertEqual(words.clock(nxt, PHOENIX), "12:02 PM MST")
+
+    def test_a_daylight_saving_zone_keeps_the_wall_time_across_both_transitions(self):
+        s = client.parse_schedule(SP_VENDOR)
+        got = exercise.occurrences(s, ts(2026, 2, 20), ts(2026, 11, 20), tz=LOS_ANGELES)
+        self.assertEqual({dt.datetime.fromtimestamp(t, LOS_ANGELES).strftime("%a %H:%M") for t in got},
+                         {"Sun 12:02"})
+        self.assertIn(ts(2026, 3, 1, 20, 2), got)  # PST
+        self.assertIn(ts(2026, 3, 8, 19, 2), got)  # spring-forward Sunday: PDT by noon
+        self.assertIn(ts(2026, 10, 25, 19, 2), got)  # PDT
+        self.assertIn(ts(2026, 11, 1, 20, 2), got)  # fall-back Sunday: PST again by noon
+        self.assertIn(ts(2026, 11, 8, 20, 2), got)
+        self.assertTrue(all(b - a in (7 * 86400 - 3600, 7 * 86400, 7 * 86400 + 3600) for a, b in zip(got, got[1:])))
+
+    def test_monthly_and_biweekly_use_the_site_date(self):
+        monthly = client.parse_schedule({"scheduleIsSet": True, "interval": 2, "day": 1, "timeUtc": "23:30"})
+        got = exercise.occurrences(monthly, ts(2026, 12, 1), ts(2027, 1, 3), tz=PHOENIX)
+        self.assertEqual(got, [ts(2026, 12, 2, 6, 30), ts(2027, 1, 2, 6, 30)])  # the 1st at 11:30 PM MST
+        biweekly = client.parse_schedule(dict(SP_VENDOR, interval=1))
+        got = exercise.occurrences(biweekly, ts(2026, 12, 1), ts(2027, 1, 1), SP_DUE, tz=PHOENIX)
+        self.assertEqual(got, [SP_DUE, SP_DUE + 14 * 86400])
+
+
+class SunPeaksExerciseTests(_ExerciseRig):
+    """End to end at the lodge zone: the vendor's 12:02 is judged at 19:02 UTC, not 12:02 UTC."""
+
+    def setUp(self):
+        super().setUp()
+        self.cloud.schedule = dict(SP_VENDOR)
+        self.conn.tz = PHOENIX
+
+    def test_the_real_schedule_confirms_the_real_exercise(self):
+        key = self.connect()
+        self.assertEqual(self.conn.exercise.next_due(self.clock.t), SP_DUE)
+        self.run_exercise(SP_DUE - 6, minutes=13)  # starts a few seconds early, like the history shows
+        self.until(SP_DUE + 4 * 3600)
+        o = self.occ(SP_DUE)
+        self.assertEqual(o["result"], "ok")
+        self.assertEqual(self.values(key)["exercise_result"], "ok")
+        self.assertNotIn("exercise_missed", self.active())
+        self.assertEqual(self.phone.keys("engine_"), [])  # the exercise isn't an unscheduled run
+        self.assertEqual(self.conn.exercise.next_due(self.clock.t), SP_DUE + 7 * 86400)
+        self.assertNotIn(str(int(ts(2026, 12, 13, 12, 2))), self.conn.state["exercise"]["occ"])
+
+
+class SampleWallTimeTests(unittest.TestCase):
+    """The sample generator behaves like a controller: it exercises at 12:02 site time in any zone."""
+
+    def _run(self, tz, due):
+        import shutil
+        import tempfile
+
+        from bdh_sdk.testing import FakeAppliances
+
+        from . import rig
+
+        rig._ensure_extension()
+        d = tempfile.mkdtemp(prefix="generac-test-")
+        self.addCleanup(shutil.rmtree, d, True)
+        clock = rig.Clock(due - 2 * 86400)
+        phone = rig.Phone()
+        hub = FakeAppliances("generac")
+        cm = hub.installed()
+        cm.__enter__()
+        self.addCleanup(cm.__exit__, None, None, None)
+        settings = {"exercise_mode": "unavailable", "vendor": "sample"}
+        conn = worker.Connector(clock=clock, data=d, settings=lambda k, dflt: settings.get(k, dflt), tz=tz,
+                                send=phone, durable=False)
+        conn.pass_once()
+        hub.connect("sample-100001")
+        conn.next_register = 0
+        while clock.t < due + 4 * 3600:
+            started = clock.t
+            wait = conn.pass_once()
+            clock.advance(worker.next_wait(started, wait, clock.t))
+        return conn.state["exercise"]["occ"]
+
+    def test_sun_peaks(self):
+        occ = self._run(PHOENIX, SP_DUE)
+        self.assertEqual(occ[str(int(SP_DUE))]["result"], "ok")
+
+    def test_mercer_island(self):
+        due = ts(2026, 12, 13, 20, 2)  # 12:02 PM PST
+        occ = self._run(LOS_ANGELES, due)
+        self.assertEqual(occ[str(int(due))]["result"], "ok")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,7 @@
 """Weekly exercise checks (plan §4).
 
-Occurrences come from the vendor schedule (UTC) when Mobile Link shares it,
+Occurrences come from the vendor schedule (controller wall time, placed in the
+site zone) when Mobile Link shares it,
 else from the ``exercise_mode`` setting: ``configured`` uses the admin's
 schedule, ``unavailable`` (the default) judges nothing (plan §4.5 b): the
 exercise fields are null, no exercise signal or OK note, runs still recorded.
@@ -102,16 +103,21 @@ def parse_configured(text, tz):
     return None if p is None else LocalWeekly(*p, tz)
 
 
+# The persisted key keeps the vendor's field name; its value is site wall time (see client.Schedule).
 def _sched_doc(s):
-    return None if s is None else {"is_set": s.is_set, "interval": s.interval, "day": s.day, "time_utc": s.time_utc}
+    return None if s is None else {"is_set": s.is_set, "interval": s.interval, "day": s.day, "time_utc": s.wall_time}
 
 
 def _sched(doc):
     return None if not doc else Schedule(doc["is_set"], doc.get("interval"), doc.get("day"), doc.get("time_utc"))
 
 
-def occurrences(s, start, end, anchor=None):
-    """Due times (UTC epoch) of schedule ``s`` in [start, end]."""
+def occurrences(s, start, end, anchor=None, tz=dt.timezone.utc):
+    """Due times (UTC epoch) of schedule ``s`` in [start, end].
+
+    A vendor :class:`Schedule` is wall time on the controller, so each occurrence is placed on its
+    local date in the site zone ``tz`` (zoneinfo handles daylight saving per date).
+    """
     if s is None or not s.is_set:
         return []
     if isinstance(s, LocalWeekly):
@@ -123,10 +129,10 @@ def occurrences(s, start, end, anchor=None):
                 out.append(t)
             d += dt.timedelta(days=1)
         return out
-    h, m = (int(x) for x in s.time_utc.split(":"))
+    h, m = (int(x) for x in s.wall_time.split(":"))
     out = []
-    day0 = dt.datetime.fromtimestamp(start, dt.timezone.utc).date() - dt.timedelta(days=1)
-    last = dt.datetime.fromtimestamp(end, dt.timezone.utc).date() + dt.timedelta(days=1)
+    day0 = dt.datetime.fromtimestamp(start, tz).date() - dt.timedelta(days=1)
+    last = dt.datetime.fromtimestamp(end, tz).date() + dt.timedelta(days=1)
     d = day0
     while d <= last:
         if s.interval in (0, 1):
@@ -134,7 +140,7 @@ def occurrences(s, start, end, anchor=None):
         else:
             hit = d.day == min(s.day, calendar.monthrange(d.year, d.month)[1])
         if hit:
-            t = dt.datetime(d.year, d.month, d.day, h, m, tzinfo=dt.timezone.utc).timestamp()
+            t = dt.datetime(d.year, d.month, d.day, h, m, tzinfo=tz).timestamp()
             if s.interval == 1 and anchor is not None and round((t - anchor) / 86400) % 14:
                 t = None
             if t is not None and start <= t <= end:
@@ -151,6 +157,7 @@ class Exercise:
         self.s.setdefault("occ", {})
         self.s.setdefault("history", [])
         self.s.setdefault("reads", [])
+        self.tz = tz
         self.mode = mode
         self.configured_text = configured or ""
         self.configured = parse_configured(configured, tz) if mode == "configured" else None
@@ -171,7 +178,7 @@ class Exercise:
             self._said_unavailable = True
             if self.mode == "configured":
                 log.warning("exercise checks are off: the exercise day and time couldn't be read "
-                            "(use a day and a time, like Sun 12:04 PM)")
+                            "(use a day and a time, like Sun 12:02 PM)")
             else:
                 log.info("exercise checks are off: Mobile Link hasn't shared the schedule and none is configured")
         return self.configured
@@ -201,7 +208,7 @@ class Exercise:
             if o.get("result") in FINAL or o.get("result") in ("missed", "unconfirmed"):
                 continue
             d = o["due"]
-            near = occurrences(new, d - 7 * 86400, d + 7 * 86400, anchor)
+            near = occurrences(new, d - 7 * 86400, d + 7 * 86400, anchor, self.tz)
             if d - EARLY > now and d not in near:
                 del self.s["occ"][key]  # historical, never missed
                 continue
@@ -243,7 +250,7 @@ class Exercise:
         since = self.s.get("since")
         if s is None or since is None:
             return
-        for d in occurrences(s, since + EARLY, now + EARLY, self.s.get("anchor")):
+        for d in occurrences(s, since + EARLY, now + EARLY, self.s.get("anchor"), self.tz):
             self.s["occ"].setdefault(str(int(d)), {"due": d, "result": "pending"})
         occ = self.s["occ"]
         if len(occ) > KEEP_OCC:
@@ -469,7 +476,7 @@ class Exercise:
 
     def next_due(self, now):
         s = self.schedule()
-        nxt = occurrences(s, now, now + 62 * 86400, self.s.get("anchor"))
+        nxt = occurrences(s, now, now + 62 * 86400, self.s.get("anchor"), self.tz)
         return nxt[0] if nxt else None
 
     def values(self, now):
@@ -486,12 +493,12 @@ class Exercise:
     def hot(self, now):
         """True inside [D - 5 min, D + 30 min] of an occurrence (1-min details cadence)."""
         s = self.schedule()
-        return bool(s) and any(occurrences(s, now - HOT[1], now + HOT[0], self.s.get("anchor")))
+        return bool(s) and any(occurrences(s, now - HOT[1], now + HOT[0], self.s.get("anchor"), self.tz))
 
     def in_window(self, t):
         """True when ``t`` falls in any exercise window (so a run then isn't a "running" note)."""
         s = self.schedule()
-        return bool(s) and any(occurrences(s, t - LATE, t + EARLY, self.s.get("anchor")))
+        return bool(s) and any(occurrences(s, t - LATE, t + EARLY, self.s.get("anchor"), self.tz))
 
     def signals(self, tz, now):
         """``{code: Signal}`` for the exercise family; empty when exercises aren't judged."""

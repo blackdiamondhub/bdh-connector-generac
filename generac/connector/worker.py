@@ -145,7 +145,7 @@ class Connector:
         if vendor == "sample" and deliver is None:
             from . import fake
 
-            self.cloud = fake.FakeCloud(self.clock, sample=True)
+            self.cloud = fake.FakeCloud(self.clock, sample=True, tz=self.tzinfo)
             deliver = self.cloud.deliver
             vault = fake.MemoryVault()
         self.vendor_kind = vendor
