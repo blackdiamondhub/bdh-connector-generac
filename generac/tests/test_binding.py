@@ -6,7 +6,11 @@ and queued notes - may reach the hub or the phone. Nothing leaves at all until a
 list under the current account succeeds and the hub connects that generator.
 """
 
-from .rig import Rig, ts
+from unittest import mock
+
+from generac.connector import fake, session, worker
+
+from .rig import UTC, Rig, ts
 
 H = 3600
 OTHER = "other@example.invalid"
@@ -201,3 +205,54 @@ class StrictEmailTests(Rig):
 
         with self.assertRaises(session.VaultError):
             self.vault_email(self.Store(OSError("hub down")))
+
+
+class SampleRestartTests(Rig):
+    """A restart is not an account change, even when the session lived only in memory (the sample source's
+    vault): the account epoch is saved with the sign-in, so the binding, registration and ledger survive."""
+
+    start = ts(2026, 12, 9, 12)  # a Wednesday: no exercise near
+
+    def make(self):
+        # As on a hub: the worker builds the sample cloud and its in-memory vault itself.
+        self.settings["vendor"] = "sample"
+        return worker.Connector(clock=self.clock, vault=None, deliver=None, data=self.dir,
+                                settings=self.get_setting, tz=UTC, send=self.phone, durable=False)
+
+    def connect(self):
+        self.run_for(1)
+        key = self.hub.connect("sample-100001")
+        self.conn.next_register = 0
+        self.run_for(1)
+        return key
+
+    def test_the_epoch_is_saved_with_the_sign_in(self):
+        self.run_for(1)
+        epoch = self.conn.gate.epoch
+        self.assertTrue(epoch)
+        reread = session.AuthGate(fake.MemoryVault(), None, self.conn.auth_file, self.clock)
+        self.assertEqual(reread.epoch, epoch)
+
+    def test_a_sample_restart_keeps_the_binding(self):
+        key = self.connect()
+        self.run_for(600)
+        epoch, bound = self.conn.state["epoch"], dict(self.conn.state["bound"])
+        mark = len(self.hub.reports)
+        self.restart()
+        with mock.patch.object(worker.Connector, "_reset_binding", autospec=True,
+                               side_effect=worker.Connector._reset_binding) as reset:
+            self.run_for(30 * 60)
+        reset.assert_not_called()
+        self.assertEqual(self.conn.state["epoch"], epoch)
+        self.assertEqual(self.conn.state["bound"], bound)
+        sent = [r for r in self.hub.reports[mark:] if r["op"] == "report" and r.get("key") == key]
+        self.assertTrue(sent)  # reporting resumes under the same key with no new Connect
+
+    def test_two_restarts_in_a_row_keep_it_too(self):
+        self.connect()
+        epoch = self.conn.state["epoch"]
+        for _ in range(2):
+            self.restart()
+            self.run_for(20 * 60)
+        self.assertEqual(self.conn.state["epoch"], epoch)
+        self.assertTrue(self.conn.state.get("bound"))

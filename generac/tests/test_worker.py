@@ -336,5 +336,128 @@ class OptionalRouteTests(Rig):
         self.assertGreater(self.cloud.calls.count("history"), 0)
 
 
+class NamingTests(Rig):
+    """ux-copy §0: the appliance is "Generator"; with several generators on the account, "Generator (<Mobile
+    Link name>)". Mobile Link's own name (often the site's) is never the appliance name on its own."""
+
+    def proposal(self, local_id="100001"):
+        self.run_for(1)
+        return self.hub.proposals[("generac", local_id)]
+
+    def add_generator(self, name="Workshop", aid=100005):
+        self.cloud.listing.append({"apparatusId": aid, "name": name, "serialNumber": f"TESTSERIAL{aid}",
+                                   "modelNumber": "TEST-MODEL-2", "type": 0})
+
+    def one(self, ml_name):
+        self.cloud.listing[0]["name"] = ml_name
+        self.cloud.details["name"] = ml_name
+        self.assertEqual(self.proposal()["name"], "Generator")
+
+    def test_one_generator_is_named_generator_not_the_mobile_link_name(self):
+        self.one("Test Generator")
+
+    def test_a_site_named_generator_is_still_generator(self):
+        self.one("The Ski Lodge")
+
+    def test_one_generator_with_no_mobile_link_name_is_generator(self):
+        self.one(None)
+
+    def test_several_generators_add_the_mobile_link_name(self):
+        self.add_generator()
+        self.assertEqual(self.proposal()["name"], "Generator (Test Generator)")
+
+    def test_several_generators_without_a_usable_name_fall_back_to_generator(self):
+        self.add_generator()
+        self.cloud.listing[0]["name"] = "   "
+        self.cloud.details["name"] = None
+        self.assertEqual(self.proposal()["name"], "Generator")
+
+    def test_a_long_mobile_link_name_fits_the_hub_limit(self):
+        self.add_generator()
+        self.cloud.listing[0]["name"] = "Lodge " * 30
+        name = self.proposal()["name"]
+        self.assertLessEqual(len(name), 80)
+        self.assertTrue(name.startswith("Generator (Lodge ") and name.endswith("…)"), name)
+
+    def test_a_listing_saved_by_an_older_build_is_read_again_before_naming(self):
+        self.add_generator()
+        self.run_for(1)
+        self.conn.state["apparatus"] = {"id": 100001, "name": "Test Generator"}  # b3's record: no count
+        self.hub.proposals.clear()
+        self.conn.next_register = 0
+        n = self.cloud.calls.count("list")
+        self.run_for(1)
+        self.assertEqual(self.cloud.calls.count("list"), n + 1)
+        self.assertEqual(self.hub.proposals[("generac", "100001")]["name"], "Generator (Test Generator)")
+
+
+class OlderBuildUpgradeTests(Rig):
+    """A b3 apparatus record (no count, no model) only makes the list due. If the list then fails, the generator
+    already verified under this account and data source keeps being monitored."""
+
+    start = ts(2026, 12, 9, 2)  # a Wednesday night: urgent signals go out at any hour
+
+    def upgrade_with_list_down(self, status=503):
+        key = self.connect()
+        self.conn.state["apparatus"] = {"id": 100001, "name": "Test Generator"}  # as b3 saved it
+        self.conn.save()
+        self.cloud.fail["list"] = status
+        self.cloud.sticky.add("list")
+        self.restart()
+        return key
+
+    def test_a_fault_is_still_raised_when_the_list_fails_after_the_upgrade(self):
+        self.upgrade_with_list_down()
+        n = len(self.cloud.calls)
+        self.conn.pass_once()  # the pass whose list refresh fails still reads the generator
+        self.assertEqual(self.cloud.calls[n:].count("list"), 1)
+        self.assertIn("details", self.cloud.calls[n:])
+        n = self.cloud.calls.count("details")
+        self.cloud.at(self.clock.t, apparatusStatus=5, alarmEcodeLabel="Overcrank")
+        self.run_for(15 * 60)
+        self.assertGreater(self.cloud.calls.count("details"), n)
+        self.assertIn("fault", self.active())
+
+    def test_the_metadata_refresh_is_retried_at_a_bounded_pace_and_then_completes(self):
+        self.upgrade_with_list_down()
+        n = self.cloud.calls.count("list")
+        self.run_for(3600)
+        tries = self.cloud.calls.count("list") - n
+        self.assertGreaterEqual(tries, 2)
+        self.assertLessEqual(tries, 3600 // worker.LIST_META_S + 1)
+        self.cloud.sticky.discard("list")
+        self.cloud.fail.pop("list", None)
+        self.run_for(worker.LIST_META_S + 60)
+        self.assertEqual(self.conn.state["apparatus"].get("count"), 1)
+        self.assertEqual(self.conn.state["apparatus"].get("model"), "TEST-MODEL-1")
+
+    def test_a_changed_account_is_not_polled_on_the_old_record(self):
+        self.upgrade_with_list_down()
+        self.cloud.email = self.vault._email = "someone-else@example.invalid"  # signs in fine; list still down
+        n = self.cloud.calls.count("details")
+        self.run_for(15 * 60)
+        self.assertEqual(self.cloud.calls.count("details"), n)
+
+
+class ModelTests(Rig):
+    """The model comes from Mobile Link: details when it has one, else the apparatus list."""
+
+    def test_the_listed_model_fills_in_when_details_leave_it_out(self):
+        self.cloud.details.pop("modelNumber")
+        self.run_for(1)
+        self.assertEqual(self.hub.proposals[("generac", "100001")]["identity"]["model"], "TEST-MODEL-1")
+
+    def test_a_details_model_wins_over_the_listed_one(self):
+        self.cloud.details["modelNumber"] = "TEST-MODEL-9"
+        self.run_for(1)
+        self.assertEqual(self.hub.proposals[("generac", "100001")]["identity"]["model"], "TEST-MODEL-9")
+
+    def test_no_model_anywhere_reports_none(self):
+        self.cloud.details.pop("modelNumber")
+        self.cloud.listing[0].pop("modelNumber")
+        self.run_for(1)
+        self.assertIsNone(self.hub.proposals[("generac", "100001")]["identity"].get("model"))
+
+
 if __name__ == "__main__":
     unittest.main()

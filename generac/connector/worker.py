@@ -48,6 +48,7 @@ RETRY_S = (30, 60, 120)
 HISTORY_S = 3600
 SCHEDULE_S = 6 * 3600
 LIST_S = 12 * 3600
+LIST_META_S = 15 * 60  # retry for a list refresh that only completes metadata (name count, model)
 REGISTER_S = 600
 DISABLE_S = 24 * 3600
 HISTORY_PAGE = 20
@@ -410,13 +411,22 @@ class Connector:
         due = st["due"]
         cur = self._binding()
         listed = st.get("listed") or {}
-        fresh = bool(st.get("apparatus")) and all(listed.get(k) == v for k, v in cur.items())
-        if fresh and now < due.get("list", 0):
+        # Two separate questions. "verified": this generator was listed under the current account and data
+        # source, so it is safe to poll. "complete": its metadata is current (b3 and earlier kept no count or
+        # model). Incomplete metadata only makes the list due now; it never stops monitoring.
+        verified = bool(st.get("apparatus")) and all(listed.get(k) == v for k, v in cur.items())
+        complete = verified and "count" in st["apparatus"]
+        until = due.get("list", 0) if complete else due.get("list_meta", 0)
+        if verified and now < until:
             return st["apparatus"]
         ok, raw = self._call("list", self.api.apparatus_list, now)
         if not ok:
-            # Only a generator listed under this account and data source is ever used.
-            return st["apparatus"] if fresh and raw != "login" else None
+            # Only a generator listed under this account and data source is ever used. A failed refresh keeps
+            # polling it; incomplete metadata is fetched again after LIST_META_S.
+            if verified and not complete:
+                due["list_meta"] = now + LIST_META_S
+            return st["apparatus"] if verified and raw != "login" else None
+        due.pop("list_meta", None)
         found = client.parse_list(raw)
         if not found:
             log.warning("no generator on this Mobile Link account")
@@ -431,7 +441,7 @@ class Connector:
         old = st.get("apparatus")
         if (old and old.get("id") != a.apparatus_id) or (st.get("bound") and st["bound"].get("id") != a.apparatus_id):
             self._reset_binding("a different generator")
-        st["apparatus"] = {"id": a.apparatus_id, "name": a.name}
+        st["apparatus"] = {"id": a.apparatus_id, "name": a.name, "model": a.model, "count": len(found)}
         st["listed"] = dict(cur, id=a.apparatus_id)
         st["due"]["list"] = now + LIST_S
         return st["apparatus"]
@@ -439,10 +449,12 @@ class Connector:
     def _register(self, now, d, app):
         if self._live_key() and now < self.next_register:
             return self.key
-        name = (app.get("name") or d.name or "Generator")[:80]
+        # ux-copy §0: "Generator", or "Generator (<Mobile Link name>)" with several on the account.
+        name = words.appliance_name(int(app.get("count") or 1), app.get("name") or d.name)
         # Sample ids carry a prefix, so a made-up generator can never take a real one's appliance record.
         local_id = f"sample-{d.apparatus_id}" if self.vendor_kind == "sample" else str(d.apparatus_id)
-        reg = ap.register(local_id, contract.BASE, name, identity=reads.identity(d), extends=contract.ID)
+        reg = ap.register(local_id, contract.BASE, name, identity=reads.identity(d, app.get("model")),
+                          extends=contract.ID)
         self.next_register = now + (REGISTER_S if reg.status == "connected" else 60)
         self.key = reg.key if reg.status == "connected" else None
         if self.key and d.apparatus_id == (self.state.get("listed") or {}).get("id"):
