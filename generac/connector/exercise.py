@@ -330,11 +330,13 @@ class Exercise:
         """
         occ = self.s["occ"]
         stale = [k for k, o in occ.items() if o.get("v") != LEDGER]
-        if not self.tz_known or (self.s.get("ledger") == LEDGER and not stale):
+        if self.s.get("ledger") == LEDGER and not stale:
             return None
-        if not stale and self.s.get("ledger") != LEDGER and "anchor" not in self.s:
-            self.s["ledger"] = LEDGER
+        if not stale and "anchor" not in self.s:
+            self.s["ledger"] = LEDGER  # nothing an older ledger placed: no zone needed to say so
             return []
+        if not self.tz_known:
+            return None
         s = self.schedule()
         if s is None:
             return None  # nothing is judged without a schedule; check when one is in force
@@ -365,6 +367,15 @@ class Exercise:
                      "the generator's own clock time)", len(retired))
         self.s["ledger"] = LEDGER
         return retired
+
+    def settled(self):
+        """True once no older-ledger exercise data is waiting for ``migrate``.
+
+        Until then, everything exercise-derived (the report's exercise fields, exercise and run
+        events, exercise and run notes, the missed/failed/unconfirmed alerts) is held: it may have
+        been worked out at the wrong time and can't be taken back once it has left.
+        """
+        return self.s.get("ledger") == LEDGER and all(o.get("v") == LEDGER for o in self.s["occ"].values())
 
     def start_watching(self, now):
         """The first good read: occurrences due before this are never judged."""
@@ -655,7 +666,7 @@ class Exercise:
             for code in ("exercise_missed", "exercise_failed", "exercise_unconfirmed"):
                 out[code] = clear(code)
             return out
-        if not self.tz_known:
+        if not self.tz_known or not self.settled():
             return out
         decided = sorted((o for o in self.s["occ"].values() if o.get("result") not in (None, "pending")),
                          key=lambda o: o["due"])

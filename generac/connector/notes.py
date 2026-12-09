@@ -52,11 +52,14 @@ class Outbox:
                 return "too late"
         return None
 
-    def flush(self, now, *, epoch, first_good, enabled):
-        """Try every queued note; returns how many the hub took."""
+    def flush(self, now, *, epoch, first_good, enabled, hold=None):
+        """Try every queued note; returns how many the hub took. ``hold(key)`` True keeps a note queued untouched."""
         sent = 0
         keep = []
         for n in self.s["outbox"]:
+            if hold is not None and hold(n["key"]):
+                keep.append(n)
+                continue
             why = self._why_not(n, now, epoch, first_good, enabled)
             if why:
                 log.info("phone note %s not sent: %s", n["key"].split(":")[0], why)

@@ -917,6 +917,63 @@ class SiteZoneTests(_ExerciseRig):
         self.assertEqual(self.occ(SUNDAY + 7 * 86400)["result"], "ok")  # judged once the zone is back
         self.assertNotIn("exercise_missed", self.active())
 
+    def test_b2_output_queued_at_the_upgrade_waits_for_the_ledger_update(self):
+        """Restart from 0.1.0b2 with its exercise output still queued, the zone missing, then the zone back."""
+        self.cloud.schedule = dict(SP_VENDOR)
+        self.set_zone("UTC")  # places the vendor's 12:02 where 0.1.0b2 did
+        key = self.connect()
+        self.phone.up = False  # 0.1.0b2's notes are still queued at the upgrade
+        self.run_exercise(SP_DUE - 6, minutes=13)
+        self.until(SP_DUE + 3 * 3600)
+        self.assertEqual(self.occ(WRONG)["result"], "ok")  # the 5:02 AM check took the 12:02 run
+        st = self.conn.state
+        self.assertEqual([n["key"] for n in st["notes"]["outbox"] if n["key"].startswith("exercise:")],
+                         ["exercise:2026-12-13"])
+        st["notes"]["outbox"].append({"key": f"engine_stop:{int(SP_DUE - 6)}", "title": "Generator stopped",
+                                      "body": "b2", "at": SP_DUE + 13 * MIN, "epoch": st.get("epoch"),
+                                      "setting": "confirm_power_back", "priority": "low", "cutoff": True})
+        st["events"] += [{"kind": "exercise_completed", "at": SP_DUE, "data": {"due_at": WRONG, "result": "ok"}},
+                         {"kind": "run_recorded", "at": SP_DUE + 13 * MIN,
+                          "data": {"started_at": SP_DUE - 6, "ended_at": SP_DUE + 13 * MIN, "minutes": 13.1,
+                                   "run_kind": "run", "start_seen": True}}]
+        ex = st["exercise"]
+        ex.pop("ledger", None)
+        for o in ex["occ"].values():
+            o.pop("v", None)
+        self.conn.save()
+        self.phone.up = True
+        self.set_zone(None)
+        mark = len(self.hub.reports)
+        conn = self.restart()
+        t0 = self.clock.t
+        self.cloud.at(t0 + 30 * MIN, apparatusStatus=5, statusLabel="Fault")  # unrelated: must not wait
+        self.cloud.at(t0 + 90 * MIN, apparatusStatus=1, statusLabel="Ready to run")
+        self.until(t0 + 2 * 3600)
+        held = self.hub.reports[mark:]
+        self.assertEqual(self.phone.sent, [])  # no exercise or run note at the wrong time
+        self.assertEqual([r for r in held if r["op"] == "event" and r["kind"] in ("exercise_completed",
+                                                                                  "run_recorded")], [])
+        self.assertTrue([r for r in held if r["op"] == "report"])  # readings keep flowing...
+        self.assertEqual({r["values"]["exercise_due_at"] for r in held if r["op"] == "report"}, {None})  # ...not the old due
+        faults = [r["signal"]["active"] for r in held if r["op"] == "signal" and r["signal"]["code"] == "fault"]
+        self.assertEqual(faults[:1] + faults[-1:], [True, False])  # problem alerts raised and cleared meanwhile
+        self.assertNotIn("ledger", conn.state["exercise"])
+        mark = len(self.hub.reports)
+        self.set_zone("America/Phoenix")
+        self.until(t0 + 3 * 3600)
+        after = self.hub.reports[mark:]
+        self.assertEqual(conn.state["exercise"]["ledger"], exercise.LEDGER)
+        self.assertEqual(self.occ(SP_DUE)["result"], "ok")
+        self.assertEqual(self.phone.keys("exercise:"), ["exercise:2026-12-13"])  # the corrected one, not suppressed
+        self.assertIn("12:01", self.phone.sent[0]["body"])
+        self.assertEqual(self.phone.keys("engine_"), [])
+        done = [r["data"]["due_at"] for r in after if r["op"] == "event" and r["kind"] == "exercise_completed"]
+        self.assertEqual(done, [SP_DUE])
+        kinds = [r["data"]["run_kind"] for r in after if r["op"] == "event" and r["kind"] == "run_recorded"]
+        self.assertEqual(kinds, ["exercise_window"])
+        self.assertEqual(self.values(key)["exercise_due_at"], SP_DUE)
+        self.assertNotIn(WRONG, {r["values"]["exercise_due_at"] for r in after if r["op"] == "report"})
+
 
 if __name__ == "__main__":
     unittest.main()

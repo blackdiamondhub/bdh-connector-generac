@@ -55,6 +55,10 @@ HISTORY_PAGES = 10
 BUDGET_MARGIN_S = 30
 NOTE_RUN_AFTER_S = 5 * 60
 MAX_EVENTS = 100
+# Exercise-derived output held while an older ledger's exercise data waits to be updated
+# (Exercise.settled); problem alerts and other events keep flowing.
+HELD_EVENTS = ("exercise_completed", "run_recorded")
+HELD_NOTES = ("exercise", "engine_start", "engine_stop")
 VAULT_RETRY_S = 60
 IDLE_S = 300
 
@@ -212,6 +216,10 @@ class Connector:
             site_date = dt.datetime.fromtimestamp(due, dt.timezone.utc).astimezone(ex.tz).date()
             out.drop(f"exercise:{site_date.isoformat()}")
         # A run in the real exercise window was taken for an unscheduled one: its queued notes are wrong too.
+        for e in self.state["events"]:
+            if e["kind"] == "run_recorded" and e["data"].get("run_kind") == "run" and \
+                    ex.in_window(e["data"].get("started_at") or 0):
+                e["data"]["run_kind"] = "exercise_window"
         for n in list(self.state["notes"].get("outbox", [])):
             kind, _, start = n["key"].partition(":")
             if kind in ("engine_start", "engine_stop") and start.isdigit() and ex.in_window(int(start)):
@@ -512,7 +520,7 @@ class Connector:
         for o, old in changed:
             self._exercise_changed(now, o, old, d, key)
         if key:
-            values = reads.values(d, ex.values(now) if ex.schedule() is not None else None)
+            values = reads.values(d, ex.values(now) if ex.schedule() is not None and ex.settled() else None)
             if values is not None:
                 try:
                     ap.report(key, values, observed_at=now)
@@ -551,8 +559,12 @@ class Connector:
         key = self._live_key()
         if not key:
             return
+        settled = self.exercise.settled()
         keep = []
         for e in self.state["events"]:
+            if not settled and e["kind"] in HELD_EVENTS:
+                keep.append(e)  # may be at the wrong time: kept until the ledger update has run
+                continue
             try:
                 ok = ap.event(key, e["kind"], observed_at=e["at"], **e["data"])
             except ValueError as exc:  # malformed: never accepted, so don't retry it forever
@@ -700,8 +712,9 @@ class Connector:
         if not self._live_key():
             return  # nothing leaves before the generator is bound to the current account
         s = self.settings
+        held = None if self.exercise.settled() else (lambda key: key.split(":")[0] in HELD_NOTES)
         self.outbox.flush(now, epoch=self.state.get("epoch"), first_good=self.state.get("first_good_read_at"),
-                          enabled=lambda name: bool(s.get(name)))
+                          enabled=lambda name: bool(s.get(name)), hold=held)
 
     def _step_save(self, now):
         self.save()
