@@ -3,18 +3,25 @@
 The fake's schedule (fixtures/exercise_schedule.json) is weekly, Sunday 19:04 UTC.
 """
 
+import datetime as dt
+import itertools
 import unittest
+from zoneinfo import ZoneInfo
 
 from bdh_sdk import appliances as ap
 
+from generac.connector import copy as words
 from generac.connector import exercise
 
-from .rig import SUNDAY, Rig, ts
+from .rig import SUNDAY, UTC, Rig, ts
+
+PHOENIX = ZoneInfo("America/Phoenix")
+VANCOUVER = ZoneInfo("America/Vancouver")
 
 MIN = 60
 
 
-class ExerciseTests(Rig):
+class _ExerciseRig(Rig):
     def run_exercise(self, start=SUNDAY, minutes=12, history=True, end_status=1):
         self.cloud.at(start, apparatusStatus=3, statusLabel="Exercising")
         self.cloud.at(start + minutes * MIN, apparatusStatus=end_status, statusLabel="Ready to run")
@@ -33,6 +40,11 @@ class ExerciseTests(Rig):
     def occ(self, due=SUNDAY):
         return self.conn.state["exercise"]["occ"][str(int(due))]
 
+    def ok_events(self):
+        return [e for e in self.events("exercise_completed") if "'result': 'ok'" in repr(e)]
+
+
+class ExerciseTests(_ExerciseRig):
     def test_an_exercise_that_ran_is_confirmed_once(self):
         key = self.connect()
         self.run_exercise()
@@ -129,7 +141,8 @@ class ExerciseTests(Rig):
 
     def test_the_configured_schedule_is_used_when_mobile_link_wont_share(self):
         self.cloud.schedule_status = 404
-        self.settings.update(exercise_mode="configured", exercise_schedule="Sun 19:04")
+        self.settings.update(exercise_mode="configured", exercise_schedule="Sun 12:04 PM")
+        self.conn.tz = PHOENIX  # lodge time: 12:04 MST is the fake's 19:04 UTC
         self.connect()
         self.until(SUNDAY + 4 * 3600)
         self.assertEqual(self.occ()["result"], "missed")
@@ -139,6 +152,59 @@ class ExerciseTests(Rig):
         self.connect()
         self.run_for(600)
         self.assertEqual(self.active()["exercise_unscheduled"]["severity"], ap.CHECK)
+
+
+class ConfiguredButUnreadableTests(_ExerciseRig):
+    """UX: no silent failure when "Use the day and time below" is chosen but the field can't be used."""
+
+    def configured(self, text):
+        self.cloud.schedule_status = 404
+        self.settings.update(exercise_mode="configured", exercise_schedule=text)
+        self.connect()
+        self.run_for(600)
+
+    def test_an_unreadable_day_and_time_is_a_check_quoting_it(self):
+        self.configured("Sunday  noon")
+        s = self.active()["exercise_unscheduled"]
+        self.assertEqual(s["severity"], ap.CHECK)
+        self.assertEqual(s["text"], "Exercises aren't being checked: the exercise day and time in Settings → Apps → "
+                                    "Generac (\"Sunday noon\") can't be read. Use a day and a time, like Sun 12:04 PM.")
+        self.assertEqual(s["guest_text"], "The backup generator needs a check. Nothing for you to do.")
+
+    def test_an_empty_day_and_time_is_a_check(self):
+        self.configured("")
+        s = self.active()["exercise_unscheduled"]
+        self.assertEqual(s["text"], "Exercises aren't being checked: no exercise day and time is entered in "
+                                    "Settings → Apps → Generac. Use a day and a time, like Sun 12:04 PM.")
+        self.assertEqual(s["guest_text"], "The backup generator needs a check. Nothing for you to do.")
+
+    def test_a_long_value_is_cut_to_24_characters(self):
+        self.configured("every sunday around lunchtime please")
+        self.assertIn('("every sunday around lunc")', self.active()["exercise_unscheduled"]["text"])
+
+    def test_fixing_the_field_clears_it(self):
+        self.configured("Sunday noon")
+        self.assertIn("exercise_unscheduled", self.active())
+        self.settings["exercise_schedule"] = "Sun 12:04 PM"
+        self.run_for(600)
+        self.assertNotIn("exercise_unscheduled", self.active())
+
+    def test_a_readable_value_is_no_check(self):
+        self.configured("Sun 12:04 PM")
+        self.assertNotIn("exercise_unscheduled", self.active())
+
+    def test_the_vendor_schedule_wins_over_an_unreadable_field(self):
+        self.settings.update(exercise_mode="configured", exercise_schedule="Sunday noon")
+        self.connect()
+        self.run_for(600)
+        self.assertNotIn("exercise_unscheduled", self.active())
+
+    def test_dont_check_exercises_is_no_check(self):
+        self.cloud.schedule_status = 404
+        self.settings.update(exercise_mode="unavailable", exercise_schedule="Sunday noon")
+        self.connect()
+        self.run_for(600)
+        self.assertNotIn("exercise_unscheduled", self.active())
 
     def test_an_exercise_before_the_first_read_is_never_judged(self):
         self.clock.t = SUNDAY + 3 * 3600
@@ -159,19 +225,240 @@ class ExerciseTests(Rig):
         self.assertEqual(self.phone.keys("exercise:"), ["exercise:2026-12-13"])
 
 
+class ExerciseEvidenceTests(_ExerciseRig):
+    """Finding 4: ``ok`` needs a real start, a real end and the whole of end+5 min watched."""
+
+    def test_losing_the_link_mid_run_is_not_an_end(self):
+        self.cloud.history_status = 500
+        self.connect()
+        self.cloud.at(SUNDAY, apparatusStatus=3, statusLabel="Exercising")
+        self.cloud.at(SUNDAY + 13 * MIN, isConnected=False, apparatusStatus=7)
+        self.cloud.at(SUNDAY + 3 * 3600, isConnected=True, apparatusStatus=1)
+        self.until(SUNDAY + 8 * 3600)
+        self.assertNotEqual(self.occ()["result"], "ok")
+        self.assertEqual(self.phone.keys("exercise:"), [])
+        self.assertEqual(self.ok_events(), [])
+
+    def test_link_lost_right_after_the_end_is_not_ok(self):
+        self.cloud.history_status = 500
+        self.connect()
+        self.run_exercise(history=False)
+        self.cloud.at(SUNDAY + 13 * MIN, isConnected=False, apparatusStatus=7)
+        self.cloud.at(SUNDAY + 3 * 3600, isConnected=True, apparatusStatus=1)
+        self.until(SUNDAY + 8 * 3600)
+        self.assertNotEqual(self.occ()["result"], "ok")  # end+5 min was never watched
+        self.assertEqual(self.phone.keys("exercise:"), [])
+
+    def test_a_history_end_that_is_offline_is_not_an_end(self):
+        self.connect()
+        self.cloud.at(SUNDAY - 30 * MIN, isConnected=False, apparatusStatus=7)
+        self.cloud.at(SUNDAY + 3 * 3600, isConnected=True, apparatusStatus=1)
+        self.cloud.add_history(SUNDAY, 3, "Exercising")
+        self.cloud.add_history(SUNDAY + 12 * MIN, 7, "Communication issue")
+        self.until(SUNDAY + 8 * 3600)
+        self.assertNotEqual(self.occ()["result"], "ok")
+
+    def test_a_fault_three_minutes_after_the_end_fails_it(self):
+        self.connect()
+        self.run_exercise()
+        self.cloud.at(SUNDAY + 15 * MIN, apparatusStatus=5, alarmEcodeLabel="Overcrank")
+        self.until(SUNDAY + 4 * 3600)
+        self.assertEqual(self.occ()["result"], "failed")
+        self.assertEqual(self.phone.keys("exercise:"), [])
+        self.assertEqual(self.ok_events(), [])
+
+    def test_a_schedule_edit_after_the_run_keeps_the_run(self):
+        self.connect()
+        self.run_exercise()
+        self.until(SUNDAY + 2 * MIN)
+        self.cloud.schedule = dict(self.cloud.schedule)
+        self.conn.state["due"]["schedule"] = 0
+        self.cloud.schedule["timeUtc"] = "20:30"  # edited mid-run: the old time is still remembered
+        self.until(SUNDAY + 4 * 3600)
+        self.assertEqual(self.occ()["result"], "ok")
+        self.assertEqual(len(self.phone.keys("exercise:")), 1)
+
+    def test_missed_unconfirmed_missed_is_not_two_in_a_row(self):
+        self.connect()
+        self.until(SUNDAY + 4 * 3600)
+        self.assertEqual(self.occ()["result"], "missed")
+        week2 = SUNDAY + 7 * 86400
+        self.cloud.history_status = 500
+        self.cloud.at(week2 - 30 * MIN, isConnected=False, apparatusStatus=7)
+        self.cloud.at(week2 + 3 * 3600, isConnected=True, apparatusStatus=1)
+        self.until(week2 + 8 * 3600)
+        self.assertEqual(self.occ(week2)["result"], "unconfirmed")
+        self.cloud.history_status = 200
+        week3 = week2 + 7 * 86400
+        self.until(week3 + 4 * 3600)
+        self.assertEqual(self.occ(week3)["result"], "missed")
+        self.assertEqual(self.active()["exercise_missed"]["severity"], ap.CHECK)
+
+    def test_a_disconnected_start_is_not_ok(self):
+        """A 9-minute run seen connected for only its last 4 minutes: the start is a stale status."""
+        self.cloud.history_status = 500
+        self.connect()
+        self.cloud.at(SUNDAY, isConnected=False, apparatusStatus=3, statusLabel="Exercising")
+        self.cloud.at(SUNDAY + 5 * MIN, isConnected=True)
+        self.cloud.at(SUNDAY + 9 * MIN, apparatusStatus=1, statusLabel="Ready to run")
+        self.until(SUNDAY + 8 * 3600)
+        self.assertNotEqual(self.occ()["result"], "ok")
+        self.assertEqual(self.phone.keys("exercise:"), [])
+        self.assertEqual(self.ok_events(), [])
+
+    def test_a_disconnected_first_read_cant_start_the_run(self):
+        """Watched connected from one minute in: the first, disconnected "exercising" read isn't the start."""
+        self.cloud.history_status = 500
+        self.connect()
+        self.cloud.at(SUNDAY, isConnected=False, apparatusStatus=3, statusLabel="Exercising")
+        self.cloud.at(SUNDAY + 1 * MIN, isConnected=True)
+        self.cloud.at(SUNDAY + 9 * MIN, apparatusStatus=1, statusLabel="Ready to run")
+        self.until(SUNDAY + 8 * 3600)
+        self.assertNotEqual(self.occ()["result"], "ok")
+        self.assertEqual(self.ok_events(), [])
+
+    def _unknown_all_window(self, code):
+        """Connected all through the window, but the status was ``code``."""
+        self.cloud.history_status = 500
+        self.connect()
+        self.cloud.at(SUNDAY - 20 * MIN, apparatusStatus=code, statusLabel="")
+        self.cloud.at(SUNDAY + 3 * 3600, apparatusStatus=1, statusLabel="Ready to run")
+        self.until(SUNDAY + 8 * 3600)
+        self.assertEqual(self.occ()["result"], "unconfirmed")
+        self.assertNotIn("exercise_missed", self.active())
+
+    def test_unknown_status_reads_never_prove_a_miss(self):
+        self._unknown_all_window(0)  # Mobile Link's own "Unknown"
+
+    def test_unrecognised_status_reads_never_prove_a_miss(self):
+        self._unknown_all_window(99)  # a code it hasn't used before: parsed as no status
+
+    def test_an_unknown_status_mid_run_cant_fill_the_duration(self):
+        """Connected throughout, but Mobile Link said "Unknown" for the middle of the run."""
+        self.cloud.history_status = 500
+        self.connect()
+        self.cloud.at(SUNDAY, apparatusStatus=3, statusLabel="Exercising")
+        self.cloud.at(SUNDAY + 2 * MIN, apparatusStatus=0, statusLabel="")
+        self.cloud.at(SUNDAY + 7 * MIN, apparatusStatus=3, statusLabel="Exercising")
+        self.cloud.at(SUNDAY + 9 * MIN, apparatusStatus=1, statusLabel="Ready to run")
+        self.until(SUNDAY + 8 * 3600)
+        self.assertNotEqual(self.occ()["result"], "ok")
+        self.assertEqual(self.ok_events(), [])
+
+    def test_a_stale_status_across_a_link_gap_cant_fill_the_duration(self):
+        """Connected at the start and the end, but the middle of the run was never seen."""
+        self.cloud.history_status = 500
+        self.connect()
+        self.cloud.at(SUNDAY, apparatusStatus=3, statusLabel="Exercising")
+        self.cloud.at(SUNDAY + 2 * MIN, isConnected=False)
+        self.cloud.at(SUNDAY + 7 * MIN, isConnected=True)
+        self.cloud.at(SUNDAY + 9 * MIN, apparatusStatus=1, statusLabel="Ready to run")
+        self.until(SUNDAY + 8 * 3600)
+        self.assertNotEqual(self.occ()["result"], "ok")
+        self.assertEqual(self.phone.keys("exercise:"), [])
+
+    def test_the_same_run_watched_throughout_is_ok(self):
+        self.cloud.history_status = 500
+        self.connect()
+        self.cloud.at(SUNDAY, apparatusStatus=3, statusLabel="Exercising")
+        self.cloud.at(SUNDAY + 9 * MIN, apparatusStatus=1, statusLabel="Ready to run")
+        self.until(SUNDAY + 8 * 3600)
+        self.assertEqual(self.occ()["result"], "ok")
+
+
+class PacingTests(_ExerciseRig):
+    """5-minute polls stay 5 minutes apart however long a pass takes; coverage allows a late wake-up
+    but not a skipped poll."""
+
+    def _slow_gaps(self):
+        r = [x[0] for x in self.conn.state["exercise"]["reads"] if SUNDAY + 35 * MIN <= x[0] <= SUNDAY + 2 * 3600]
+        return [b - a for a, b in zip(r, r[1:])]
+
+    def test_pass_time_doesnt_stretch_the_poll_interval(self):
+        self.pass_time = 20.0
+        self.connect()
+        self.until(SUNDAY + 4 * 3600)
+        gaps = self._slow_gaps()
+        self.assertTrue(gaps)
+        self.assertLessEqual(max(gaps), 300.0 + 1e-6, gaps)
+
+    def test_a_miss_is_proved_with_pass_overhead_and_late_wake_ups(self):
+        self.pass_time = 0.15
+        lateness = itertools.cycle((0.0, 3.0, 12.0, 25.0, 0.5))
+        self.wake_late = lambda: next(lateness)
+        self.connect()
+        self.until(SUNDAY + 4 * 3600)
+        self.assertGreater(max(self._slow_gaps()), 300.0)  # the wake-ups really were late
+        self.assertEqual(self.occ()["result"], "missed")
+        self.assertIn("exercise_missed", self.active())
+
+    def test_a_skipped_poll_proves_nothing(self):
+        self.connect()
+        self.until(SUNDAY + 60 * MIN)
+        last = self.conn.state["exercise"]["reads"][-1][0]
+        self.clock.t = last + 600  # the poll due at last + 300 never happened
+        self.until(SUNDAY + 4 * 3600)
+        self.assertEqual(self.occ()["result"], "unconfirmed")
+        self.assertNotIn("exercise_missed", self.active())
+
+
 class ParseTests(unittest.TestCase):
-    def test_configured_schedule_text(self):
-        s = exercise.parse_configured("Sun 19:04")
-        self.assertEqual((s.interval, s.day, s.time_utc), (0, 0, "19:04"))
-        for bad in ("", "Sunday", "Sun 25:00", "19:04"):
-            self.assertIsNone(exercise.parse_configured(bad))
+    """The exercise day and time is entered and shown in lodge time; occurrences are UTC per date."""
+
+    def test_twelve_and_twenty_four_hour_input(self):
+        cases = {"Sun 12:04 PM": (0, 12, 4), "sun 12:04pm": (0, 12, 4), "Sunday 12:04 p.m.": (0, 12, 4),
+                 "Sun 12:04": (0, 12, 4), "Sun 12:04 AM": (0, 0, 4), "Sun 0:04": (0, 0, 4),
+                 "Mon 7:30 am": (1, 7, 30), "Sat 23:59": (6, 23, 59), "Thurs 1:00 PM": (4, 13, 0),
+                 " Tue 09.15 ": (2, 9, 15)}
+        for text, want in cases.items():
+            self.assertEqual(exercise.parse_local(text), want, text)
+
+    def test_unreadable_input(self):
+        for bad in ("", "Sunday", "12:04 PM", "Sun 25:00", "Sun 13:00 PM", "Sun 0:04 AM", "Sun 12:60",
+                    "Su 12:04", "T 12:04", "Funday 12:04", "Sun 12", "Sun 12:04 XM"):
+            self.assertIsNone(exercise.parse_local(bad), bad)
+            self.assertIsNone(exercise.parse_configured(bad, PHOENIX), bad)
+
+    def test_shown_back_in_twelve_hour_form(self):
+        for text, shown in (("Sun 12:04", "Sun 12:04 PM"), ("sun 0:04", "Sun 12:04 AM"),
+                            ("Sat 23:59", "Sat 11:59 PM"), ("mon 7:05 am", "Mon 7:05 AM")):
+            self.assertEqual(exercise.format_local(*exercise.parse_local(text)), shown)
+        self.assertEqual(words.EXERCISE_SCHEDULE_PLACEHOLDER, "Sun 12:04 PM")
+        self.assertEqual(words.EXERCISE_SCHEDULE_ERROR, "Use a day and a time, like Sun 12:04 PM.")
+
+    def _round_trip(self, tz, text, start, weeks):
+        s = exercise.parse_configured(text, tz)
+        got = exercise.occurrences(s, start, start + weeks * 7 * 86400)
+        self.assertEqual(len(got), weeks)
+        for t in got:
+            local = dt.datetime.fromtimestamp(t, tz)
+            self.assertEqual(exercise.format_local((local.weekday() + 1) % 7, local.hour, local.minute),
+                             exercise.format_local(*exercise.parse_local(text)))
+        return got
+
+    def test_round_trip_sun_peaks_fixed_utc_minus_7(self):
+        got = self._round_trip(PHOENIX, "Sun 12:04 PM", ts(2026, 1, 1), 52)
+        self.assertEqual(got[0], ts(2026, 1, 4, 19, 4))
+        self.assertTrue(all(b - a == 7 * 86400 for a, b in zip(got, got[1:])))  # no DST: always 19:04 UTC
+        self.assertIn(SUNDAY, got)
+
+    def test_round_trip_across_daylight_saving(self):
+        got = self._round_trip(VANCOUVER, "Sun 12:04 PM", ts(2025, 1, 1), 52)
+        utc = {dt.datetime.fromtimestamp(t, UTC).strftime("%H:%M") for t in got}
+        self.assertEqual(utc, {"20:04", "19:04"})  # PST and PDT, same wall clock
+        self.assertIn(ts(2025, 3, 9, 19, 4), got)  # the spring-forward Sunday, already PDT at noon
+        self.assertIn(ts(2025, 11, 2, 20, 4), got)  # the fall-back Sunday, PST again
+
+    def test_a_time_in_the_spring_forward_gap_still_happens_once(self):
+        got = exercise.occurrences(exercise.parse_configured("Sun 2:30 AM", VANCOUVER),
+                                   ts(2025, 3, 8), ts(2025, 3, 10))
+        self.assertEqual(len(got), 1)
 
     def test_occurrences_are_weekly(self):
-        s = exercise.parse_configured("Sun 19:04")
+        s = exercise.parse_configured("Sun 19:04", UTC)
         got = exercise.occurrences(s, SUNDAY - 1, SUNDAY + 15 * 86400)
         self.assertEqual(got, [SUNDAY, SUNDAY + 7 * 86400, SUNDAY + 14 * 86400])
         self.assertEqual(ts(2026, 12, 13, 19, 4), SUNDAY)
-
 
 if __name__ == "__main__":
     unittest.main()

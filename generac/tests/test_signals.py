@@ -94,6 +94,44 @@ class ReadinessTests(Rig):
         self.assertEqual(self.signals("outage_not_running"), [])
 
 
+class UrgentIncidentHoldTests(Rig):
+    """Finding 6: losing contact never clears an urgent incident; only Ready (or a real run) does."""
+
+    start = ts(2026, 12, 9, 2)
+
+    def _hold_through_link_loss(self, code, **bad):
+        self.connect()
+        self.cloud.at(self.clock.t, **bad)
+        self.run_for(900)
+        raised = self.active()[code]
+        self.assertEqual(raised["severity"], ap.CRITICAL)
+        mark = len(self.signals(code))
+        t = self.clock.t
+        self.cloud.at(t, isConnected=False, apparatusStatus=7)
+        self.cloud.at(t + 3600, isConnected=True, apparatusStatus=0)  # unknown status
+        self.cloud.at(t + 7200, isConnected=True, apparatusStatus=None)
+        self.run_for(1800)
+        self.assertEqual(self.active()[code]["text"], raised["text"])
+        self.run_for(1800)
+        self.assertEqual(self.active()[code]["text"], raised["text"])
+        self.restart()
+        self.run_for(1800)
+        self.assertEqual(self.active()[code]["text"], raised["text"])
+        self.assertFalse([s for s in self.signals(code)[mark:] if not s["active"]], "cleared without evidence")
+        # A genuine recovery: two connected Ready reads.
+        self.cloud.at(self.clock.t, isConnected=True, apparatusStatus=1)
+        self.run_for(1800)
+        self.assertNotIn(code, self.active())
+        return raised
+
+    def test_a_fault_survives_link_loss_unknown_status_and_restart(self):
+        s = self._hold_through_link_loss("fault", apparatusStatus=5, alarmEcodeLabel="Overcrank")
+        self.assertIn("Overcrank", s["text"])
+
+    def test_switched_off_survives_link_loss_unknown_status_and_restart(self):
+        self._hold_through_link_loss("switched_off", apparatusStatus=8, statusLabel="Switched off")
+
+
 class MaintenanceAndCheckInTests(Rig):
     start = ts(2026, 12, 9, 12)
 

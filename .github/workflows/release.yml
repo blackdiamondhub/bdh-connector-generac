@@ -6,7 +6,21 @@ on:
   workflow_dispatch:
 
 jobs:
+  manual-gate:
+    # Release gate (plan §8.1): the how-tos and the urgent battery/charger warning match must be
+    # checked against the controller owner's manual first. scripts/manual-gate.sh fails unless
+    # knowledge/manual-refs.md exists and carries the explicit verified marker.
+    # generac/tests/test_release_gate.py pins this job and the script.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Owner's manual references are verified
+        run: sh scripts/manual-gate.sh generac/connector/knowledge/manual-refs.md
+
   release:
+    needs: manual-gate
     # TEMP: v0.66.0b4 until a stable SDK release contains bdh-sdk #129 (pre-releases lock and smoke on
     # hub-api-N-beta) and generator/1; then back to @v0.
     uses: blackdiamondhub/bdh-sdk/.github/workflows/app-release.yml@v0.66.0b4

@@ -25,3 +25,17 @@ class ReplayTests(unittest.TestCase):
         self.assertIn("problem", [s["severity"] for s in link if s["active"]])
         ex = json.loads((REPLAY / "exercise_ok.json").read_text(encoding="utf-8"))
         self.assertIn("exercise_completed", [e.get("kind") for e in ex if e["op"] == "event"])
+
+    def _signals(self, name):
+        return [e["signal"] for e in json.loads((REPLAY / f"{name}.json").read_text(encoding="utf-8"))
+                if e["op"] == "signal"]
+
+    def test_the_night_and_maintenance_replays(self):
+        self.assertIn(("fault", "critical"), {(s["code"], s["severity"]) for s in self._signals("night_fault")
+                                              if s["active"]})
+        off = [(s["severity"], s["active"]) for s in self._signals("night_off") if s["code"] == "switched_off"]
+        self.assertIn(("critical", True), off)
+        self.assertEqual(off[-1][1], False)  # back in auto: cleared
+        m = [s for s in self._signals("maintenance") if s["code"] == "maintenance" and s["active"]]
+        self.assertTrue(m)
+        self.assertEqual({(s["family"], s["severity"]) for s in m}, {("maintenance", "maintenance")})

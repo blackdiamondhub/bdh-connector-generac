@@ -90,15 +90,23 @@ class Rig(unittest.TestCase):
         self.conn = self.make()
         return self.conn
 
+    #: Seconds each pass itself takes (added after it, as the poll thread would see) and a callable
+    #: giving each wake-up's lateness. Both 0 by default.
+    pass_time = 0.0
+    wake_late = None
+
     def run_for(self, seconds, conn=None):
-        """Passes until ``seconds`` of fake time have gone by; returns the delays used."""
+        """Passes until ``seconds`` of fake time have gone by, paced like ``worker._run``; returns the delays used."""
         conn = conn or self.conn
         end = self.clock.t + seconds
         delays = []
         while self.clock.t < end:
+            started = self.clock.t
             d = conn.pass_once()
             delays.append(d)
-            self.clock.advance(min(d, max(1.0, end - self.clock.t)))
+            self.clock.advance(self.pass_time)
+            sleep = worker.next_wait(started, d, self.clock.t) + (self.wake_late() if self.wake_late else 0.0)
+            self.clock.advance(min(sleep, max(1.0, end - self.clock.t)))
         return delays
 
     def connect(self):

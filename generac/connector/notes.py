@@ -83,3 +83,17 @@ class Outbox:
         before = len(self.s["outbox"])
         self.s["outbox"] = [n for n in self.s["outbox"] if n["epoch"] == epoch]
         return before - len(self.s["outbox"])
+
+    def drop(self, key):
+        """Drop a queued note that no longer makes sense (a start note once its run has ended)."""
+        before = len(self.s["outbox"])
+        self.s["outbox"] = [n for n in self.s["outbox"] if n["key"] != key]
+        if len(self.s["outbox"]) != before:
+            log.info("phone note %s dropped: overtaken", key.split(":")[0])
+        return before - len(self.s["outbox"])
+
+    def clear(self):
+        """Drop every queued note (the generator's binding was reset)."""
+        n = len(self.s["outbox"])
+        self.s["outbox"] = []
+        return n

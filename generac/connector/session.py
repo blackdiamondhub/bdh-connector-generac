@@ -41,6 +41,9 @@ NO_HEADER_BACKOFF_S = (10 * 60, 20 * 60, 30 * 60)
 
 REASONS = {client.InvalidCredentials: "refused", client.MfaRequired: "mfa", client.Blocked: "blocked",
            client.UnexpectedAuthFlow: "unexpected"}
+#: Blocks the hub retries by itself after BLOCK_HOLD_S (or Auth0's Retry-After, if later). The others
+#: (a refused password, a verification code) wait for the email or password in Settings to change.
+TIMED_BLOCKS = ("blocked", "unexpected")
 
 
 class VaultError(Exception):
@@ -74,14 +77,16 @@ class Vault:
         self.secrets.delete(name, app=APP)
 
     def email(self):
+        """The saved email, asked of the hub now: a cached value could belong to the previous account."""
         try:
             if self._settings is not None:
                 value = self._settings("email")
             else:
-                from bdh_sdk.settings import app_setting
+                from bdh_sdk import settings as sdk_settings
 
-                value = app_setting(APP, "email", "")
-        except Exception as exc:  # noqa: BLE001
+                with sdk_settings.strict():
+                    value = sdk_settings.app_setting(APP, "email", "")
+        except Exception as exc:  # noqa: BLE001 - includes SettingsUnavailable: no I/O this pass
             raise VaultError(type(exc).__name__) from None
         return (value or "").strip() or None
 
@@ -240,7 +245,7 @@ class AuthGate:
             if self._blocked(now):
                 self.last_check = Check("blocked", fenced=fenced)
                 return self.last_check
-            if now < float(self.state.get("next_login_at", 0)):
+            if now < max(float(self.state.get("next_login_at", 0)), self.auth_wait_until()):
                 self.last_check = Check("wait", fenced=fenced)
                 return self.last_check
             self.last_check = Check("login_due", fenced=fenced)
@@ -261,9 +266,26 @@ class AuthGate:
         b = self.block
         if not b:
             return False
-        if b.get("reason") == "blocked":
-            return now < float(b.get("at", 0)) + BLOCK_HOLD_S
+        if b.get("reason") in TIMED_BLOCKS:
+            return now < self.block_until()
         return True
+
+    def block_until(self):
+        """When a timed block (Auth0 throttling, an unexpected page) ends; 0 without one."""
+        b = self.block
+        if not b or b.get("reason") not in TIMED_BLOCKS:
+            return 0.0
+        return max(float(b.get("at", 0)) + BLOCK_HOLD_S, self.auth_wait_until())
+
+    def auth_wait_until(self):
+        """Auth0's own ``Retry-After``, kept across restarts: no Auth0 request of any kind before it."""
+        return float(self.state.get("auth_not_before", 0))
+
+    def auth0_throttled(self, retry_after, now):
+        if retry_after is None:
+            return
+        self.state["auth_not_before"] = max(self.auth_wait_until(), now + float(retry_after))
+        self._save()
 
     # -- login --------------------------------------------------------------------------------------
 
@@ -271,7 +293,8 @@ class AuthGate:
         """One throttled password sign-in. True when a new session is in use."""
         now = self.clock() if now is None else now
         with self.lock:
-            if self.creds is None or self._blocked(now) or now < float(self.state.get("next_login_at", 0)):
+            if self.creds is None or self._blocked(now) or \
+                    now < max(float(self.state.get("next_login_at", 0)), self.auth_wait_until()):
                 return False
             email, password = self.creds
             key = client.DPoPKey.generate()
@@ -282,6 +305,8 @@ class AuthGate:
             try:
                 tokens = client.login(self.transport, email, password, key, now=now)
             except client.DEFINITIVE_AUTH as exc:
+                if isinstance(exc, client.Blocked):
+                    self.auth0_throttled(exc.retry_after, now)
                 self._blocked_by(REASONS[type(exc)], email, password, now)
                 return False
             except client.GeneracError as exc:
@@ -336,16 +361,14 @@ class AuthGate:
         b = self.block
         if not b or self.session is not None:
             return None
-        retry = float(b.get("at", 0)) + BLOCK_HOLD_S if b.get("reason") == "blocked" else None
-        return b.get("reason"), retry
+        return b.get("reason"), (self.block_until() or None)
 
     def note_due(self):
         """``(reason, key_suffix, retry_at)`` when the one-time sign-in note hasn't been sent for this block."""
         b = self.block
         if not b or b.get("noted") or self.session is not None:
             return None
-        retry = float(b.get("at", 0)) + BLOCK_HOLD_S if b.get("reason") == "blocked" else None
-        return b.get("reason"), b.get("cred_mac", "")[:12], retry
+        return b.get("reason"), b.get("cred_mac", "")[:12], (self.block_until() or None)
 
     def mark_noted(self):
         if self.block:
@@ -384,7 +407,7 @@ class AuthGate:
                 raise NeedsLogin(detail="no session")
             if self.tokens is not None and self.tokens.expires_at - REFRESH_EARLY_S > now:
                 return self.tokens.access_token
-            if now < float(self.state.get("refresh_not_before", 0)):
+            if now < float(self.state.get("refresh_not_before", 0)) or now < self.auth_wait_until():
                 raise client.Unavailable(detail="refresh throttled")
             self.state["refresh_not_before"] = now + REFRESH_MIN_GAP_S
             try:
@@ -396,6 +419,7 @@ class AuthGate:
                 self._end_session(now, "refresh refused")
                 raise NeedsLogin(detail="invalid grant") from None
             except client.RateLimited as exc:
+                self.auth0_throttled(exc.retry_after, now)
                 self.rate_limited(exc.retry_after, now)
                 raise
             self.state["refresh_not_before"] = 0

@@ -14,6 +14,8 @@ for the ``sample`` source (Ready, plus a 12-minute exercise every Sunday at
 import base64
 import copy
 import datetime as dt
+import http.client
+import io
 import json
 import time
 import urllib.parse
@@ -36,8 +38,18 @@ def fixture(name):
     return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
 
 
-def _resp(request, status, body=None, headers=None):
+class _Raw:
+    """Just enough of a urllib3 response for requests to store ``Set-Cookie`` in the session's jar."""
+
+    def __init__(self, cookies):
+        text = "".join(f"Set-Cookie: {c}\r\n" for c in cookies) + "\r\n"
+        self._original_response = type("Orig", (), {"msg": http.client.parse_headers(io.BytesIO(text.encode()))})()
+
+
+def _resp(request, status, body=None, headers=None, cookies=()):
     r = requests.Response()
+    if cookies:
+        r.raw = _Raw(cookies)
     r.status_code = status
     r.request = request
     r.url = request.url
@@ -79,10 +91,15 @@ class FakeCloud:
         self.fail = {}  # route/step -> status (one-shot unless sticky)
         self.sticky = set()
         self.retry_after = None
+        self.custom_prompt = None  # "identifier" or "password": that step redirects to /u/custom-prompt
+        self.callback = None  # override the callback URI the resume step redirects to
         self.schedule_status = 200
         self.history_status = 200
+        self.history_shape = None  # f(entries) -> the body to send instead of {"statusHistory": entries}
+        self.latency = 0.0  # seconds each Mobile Link request takes on the fake clock (needs Clock.advance)
         # State.
         self.calls = []
+        self.cookies_seen = []  # (step, Cookie header) for each Auth0 request after authorize
         self.refresh_tokens = set()
         self.access_tokens = {}
         self.codes = {}
@@ -177,6 +194,8 @@ class FakeCloud:
     def _mobilelink(self, request, parts):
         route = client.check_mobilelink(request, client.OPTIONAL)
         self.calls.append(route)
+        if self.latency and hasattr(self.clock, "advance"):
+            self.clock.advance(self.latency)
         failed = self._fail(route, request)
         if failed is not None:
             return failed
@@ -201,7 +220,9 @@ class FakeCloud:
         page, size = int(q["pageNumber"]), int(q["pageSize"])
         entries = self.sample_history(self.clock()) if self.sample else self.history
         entries = [e for e in entries if client.parse_time(e["eventOccurred"]) <= self.clock()]
-        return _resp(request, 200, entries[(page - 1) * size:page * size])
+        if self.history_shape is not None:
+            return _resp(request, 200, self.history_shape(entries[(page - 1) * size:page * size]))
+        return _resp(request, 200, {"statusHistory": entries[(page - 1) * size:page * size]})
 
     def _auth(self, request, parts):
         step = next(k for k, v in client.AUTH_STEPS.items() if v == (request.method, parts.path))
@@ -213,15 +234,32 @@ class FakeCloud:
         body = client._body_text(request.body)
         if step == "authorize":
             if self.blocked:
-                return _resp(request, 429)
+                return _resp(request, 429, headers={"Retry-After": str(self.retry_after)}
+                             if self.retry_after is not None else None)
             s = self._id("st")
-            self.states[s] = {"app_state": q["state"], "jkt": q["dpop_jkt"], "challenge": q["code_challenge"]}
-            return _resp(request, 302, headers={"Location": f"/u/login/identifier?state={s}"})
+            sess = self._id("ck")
+            self.states[s] = {"app_state": q["state"], "jkt": q["dpop_jkt"], "challenge": q["code_challenge"],
+                              "cookie": sess}
+            # Like Auth0: the transaction cookie (needed by every later form step), a device cookie, and
+            # two the connector must never store or send back (a parent-domain one and an unknown name).
+            return _resp(request, 302, headers={"Location": f"/u/login/identifier?state={s}"}, cookies=(
+                f"auth0={sess}; Path=/; Secure; HttpOnly; SameSite=None",
+                f"did=d-{sess}; Path=/; Secure; HttpOnly",
+                "tracker=t1; Domain=ecobee.com; Path=/; Secure",
+                "other=o1; Path=/; Secure"))
         form = dict(urllib.parse.parse_qsl(body))
         s = q.get("state")
         flow = self.states.get(s)
         if flow is None and step != "token":
             return _resp(request, 400, '<div data-error-code="invalid-state"></div>')
+        if step != "token":
+            self.cookies_seen.append((step, request.headers.get("Cookie")))
+            if f"auth0={flow['cookie']}" not in (request.headers.get("Cookie") or ""):
+                return _resp(request, 400, '<div data-error-code="invalid-state"></div>')
+        else:
+            self.cookies_seen.append((step, request.headers.get("Cookie")))
+        if self.custom_prompt == step:
+            return _resp(request, 302, headers={"Location": f"/u/custom-prompt/1234?state={s}"})
         if step == "identifier":
             return _resp(request, 302, headers={"Location": f"/u/login/password?state={s}"})
         if step == "password":
@@ -234,7 +272,7 @@ class FakeCloud:
             code = self._id("code")
             self.codes[code] = flow
             return _resp(request, 302, headers={
-                "Location": f"{client.CALLBACK_PREFIX}?code={code}&state={flow['app_state']}"})
+                "Location": f"{self.callback or client.REDIRECT_URI}?code={code}&state={flow['app_state']}"})
         return self._token(request, json.loads(body))
 
     def _token(self, request, body):

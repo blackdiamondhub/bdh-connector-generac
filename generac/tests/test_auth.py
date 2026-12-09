@@ -103,6 +103,115 @@ class SignInTests(Rig):
         self.assertEqual(self.logins(), 1)
 
 
+class Auth0SessionCookieTests(Rig):
+    """Finding 1: Auth0's own session cookies carry across the form steps, and nothing else ever does."""
+
+    def test_the_login_carries_only_auth0_cookies_and_only_on_the_form_steps(self):
+        self.run_for(60)
+        self.assertIn("details", self.cloud.calls)  # the fake refuses a form step without its auth0 cookie
+        seen = dict(self.cloud.cookies_seen[:4])
+        for step in ("identifier", "password", "resume"):
+            self.assertIn("auth0=", seen[step] or "", step)
+        for step, header in self.cloud.cookies_seen:
+            self.assertNotIn("tracker=", header or "")
+            self.assertNotIn("other=", header or "")
+        self.run_for(3 * H)  # refreshes
+        tokens = [h for step, h in self.cloud.cookies_seen if step == "token"]
+        self.assertGreaterEqual(len(tokens), 3)
+        self.assertEqual(set(tokens), {None})  # the code exchange and every refresh carry no cookie
+
+    def _custom_prompt(self, step, calls):
+        self.cloud.custom_prompt = step
+        self.run_for(60)
+        auth = [c for c in self.cloud.calls if c in ("authorize", "identifier", "password", "resume", "token")]
+        self.assertEqual(auth, calls)  # the custom-prompt redirect is never followed
+        self.assertLessEqual(self.cloud.calls.count("password"), 1)  # the password is never replayed
+        self.assertEqual(self.conn.gate.block["reason"], "unexpected")
+        self.run_for(23 * H)
+        self.assertEqual([c for c in self.cloud.calls if c == "authorize"], ["authorize"])  # held a day
+        # ...then the hub tries again by itself, as the sign-in copy says (no settings change needed).
+        self.cloud.custom_prompt = None
+        self.run_for(2 * H)
+        self.assertEqual(self.cloud.calls.count("authorize"), 2)
+        self.assertIn("details", self.cloud.calls)
+
+    def test_a_custom_prompt_after_the_email_stops_the_sign_in(self):
+        self._custom_prompt("identifier", ["authorize", "identifier"])
+
+    def test_a_custom_prompt_after_the_password_stops_the_sign_in(self):
+        self._custom_prompt("password", ["authorize", "identifier", "password"])
+
+    def test_a_callback_that_isnt_exactly_ours_stops_before_the_token_step(self):
+        from generac.connector import client
+
+        self.cloud.callback = client.REDIRECT_URI + "x"
+        self.run_for(60)
+        self.assertNotIn("token", self.cloud.calls)
+        self.assertEqual(self.conn.gate.block["reason"], "unexpected")
+
+
+class Auth0RetryAfterTests(Rig):
+    """Finding 5: Auth0's Retry-After is honoured across steps and restarts."""
+
+    def test_a_sign_in_retry_after_outlasts_the_day_hold_and_a_restart(self):
+        self.cloud.blocked = True
+        self.cloud.retry_after = 3 * 86400
+        self.run_for(60)
+        self.assertEqual(self.cloud.calls.count("authorize"), 1)
+        self.cloud.blocked = False
+        self.restart()
+        self.run_for(2 * 86400)
+        self.assertEqual(self.cloud.calls.count("authorize"), 1)  # the 24 h hold alone would have retried
+        self.run_for(int(1.5 * 86400))
+        self.assertEqual(self.cloud.calls.count("authorize"), 2)
+        self.assertIn("details", self.cloud.calls)
+
+    def test_a_resume_429_is_held_for_its_retry_after_across_a_restart(self):
+        self.cloud.fail["resume"] = 429
+        self.cloud.retry_after = 3 * 86400
+        self.run_for(60)
+        self.assertEqual(self.cloud.calls.count("authorize"), 1)
+        self.assertEqual(self.conn.gate.block["reason"], "blocked")  # a throttle, not an unexpected page
+        self.restart()
+        self.run_for(2 * 86400)
+        self.assertEqual(self.cloud.calls.count("authorize"), 1)  # the 24 h hold alone would have retried
+        self.run_for(int(1.5 * 86400))
+        self.assertEqual(self.cloud.calls.count("authorize"), 2)
+        self.assertIn("details", self.cloud.calls)
+
+    def test_a_refresh_retry_after_stops_auth0_and_mobile_link(self):
+        self.run_for(H)
+        stamps = []
+        orig_auth, orig_ml = self.cloud._auth, self.cloud._mobilelink
+
+        def auth(req, parts):
+            stamps.append(self.clock.t)
+            return orig_auth(req, parts)
+
+        def ml(req, parts):
+            stamps.append(self.clock.t)
+            return orig_ml(req, parts)
+
+        self.cloud._auth, self.cloud._mobilelink = auth, ml
+        self.cloud.retry_after = 7200
+        self.cloud.fail["token"] = 429
+        # Run until that refresh is refused (bounded, so a broken sign-in fails here instead of hanging).
+        refused_at = self.clock.t
+        for _ in range(500):
+            if "token" not in self.cloud.fail:
+                break
+            refused_at = self.clock.t
+            self.clock.advance(self.conn.pass_once())
+        self.assertNotIn("token", self.cloud.fail, "the refresh was never attempted")
+        before = len(stamps)
+        self.restart()
+        self.run_for(refused_at + 7200 - 60 - self.clock.t)
+        self.assertEqual(len(stamps), before, "no Auth0 or Mobile Link request inside the Retry-After")
+        self.run_for(3600)
+        self.assertGreater(len(stamps), before)
+        self.assertGreaterEqual(min(stamps[before:]) - refused_at, 7200)
+
+
 class AccountChangeTests(Rig):
     def test_a_new_account_fences_queued_notes_and_old_tokens(self):
         self.connect()
