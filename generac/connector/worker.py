@@ -184,7 +184,7 @@ class Connector:
     # -- the pass ----------------------------------------------------------------------------------
 
     def pass_once(self):
-        """One pass; seconds until the next. Never raises."""
+        """One pass; seconds from this pass's start until the next one should start. Never raises."""
         now = self.clock()
         wait = IDLE_S
         for name in ("settings", "main", "notes", "save"):
@@ -445,8 +445,9 @@ class Connector:
         deadline = now + self._cadence(now, d) - BUDGET_MARGIN_S
         self._good_read(now, d, app)
         self._optional(now, app, deadline)
-        # The next details read is due one cadence after this one started, however long the pass took.
-        return max(1.0, self._cadence(now, d) - (self.clock() - now))
+        # The next details read is due one cadence after this pass started; the poll thread
+        # subtracts however long the whole pass took (next_wait), so pass time never stretches it.
+        return self._cadence(now, d)
 
     # -- a valid read ------------------------------------------------------------------------------
 
@@ -672,9 +673,19 @@ def _phone(title, body, **kw):
 
 # -- the thread ------------------------------------------------------------------------------------
 
-def _run(stop, connector=None):
+def next_wait(started, wait, now):
+    """Seconds left to sleep so the next pass starts ``wait`` after this one ``started``.
+
+    Polls run against a fixed deadline: the pass's own time (vendor calls, notes, saving) comes
+    out of the interval instead of adding to it, so a 5-minute poll stays 5 minutes apart.
+    """
+    return max(0.0, started + wait - now)
+
+
+def _run(stop, connector=None, mono=time.monotonic):
     c = connector
     while not stop.is_set():
+        started = mono()
         try:
             if c is None:
                 c = Connector()
@@ -682,7 +693,7 @@ def _run(stop, connector=None):
         except Exception as exc:  # noqa: BLE001 - nothing ends the loop
             log.warning("poll failed: %s", type(exc).__name__)
             wait = RETRY_S[-1]
-        stop.wait(wait)
+        stop.wait(next_wait(started, wait, mono()))
 
 
 _started = None

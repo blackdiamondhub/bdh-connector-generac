@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from bdh_sdk import appliances as ap
 
 from . import copy as words
-from .client import Schedule
+from .client import Schedule, known_status
 
 log = logging.getLogger(__name__)
 
@@ -31,9 +31,9 @@ UPGRADE = 24 * 3600  # missed/unconfirmed may still become ok
 STEP = 2 * MIN  # P evidence resolution
 HOT = (5 * MIN, 30 * MIN)  # 1-min cadence over [D - 5, D + 30]
 SLOW_STEP = 5 * MIN
+JITTER = 30  # pass time and wake latency a 5-minute poll may slip by; a skipped poll (~10 min) never fits
 BAND_UNVERIFIED = (8, 20)
 KEEP_READS = 400
-UNKNOWN = (None, 0)  # no status, or Mobile Link's own "Unknown"
 KEEP_HISTORY = 500
 KEEP_OCC = 12
 UNCONFIRMED_RUN = 3
@@ -213,10 +213,11 @@ class Exercise:
     # -- evidence ----------------------------------------------------------------------------------
 
     def on_read(self, t, status, connected):
-        """A valid details read (status may be None)."""
+        """A valid details read (status may be None; every unknown form is stored as None)."""
         reads = self.s["reads"]
         if reads and t <= reads[-1][0]:
             return
+        status = known_status(status)
         reads.append([t, status, bool(connected) and status not in (6, 7)])
         if len(reads) > KEEP_READS:
             del reads[:len(reads) - KEEP_READS]
@@ -225,8 +226,9 @@ class Exercise:
         """Entries read now (newest first); ``back_to`` is how far back the read is complete, None if a page failed."""
         have = {(a, s) for a, s, _ in self.s["history"]}
         for e in entries:
-            if (e.at, e.status) not in have:
-                self.s["history"].append([e.at, e.status, (e.message or "")[:80]])
+            st = known_status(e.status)
+            if (e.at, st) not in have:
+                self.s["history"].append([e.at, st, (e.message or "")[:80]])
         self.s["history"].sort(key=lambda x: x[0])
         if len(self.s["history"]) > KEEP_HISTORY:
             del self.s["history"][:len(self.s["history"]) - KEEP_HISTORY]
@@ -288,7 +290,7 @@ class Exercise:
                 for j in range(i + 1, len(reads)):
                     b = reads[j]
                     a = reads[j - 1]
-                    if not b[2] or b[1] in UNKNOWN or b[0] - a[0] > STEP:
+                    if not b[2] or known_status(b[1]) is None or b[0] - a[0] > STEP:
                         steady = False
                     if b[1] == 3 or not (b[2] and b[1] in END_STATUSES):
                         continue
@@ -340,13 +342,14 @@ class Exercise:
     def _p_covered(self, o):
         """Connected reads with a known status from D - EARLY to D + LATE, no gap a run could hide in."""
         d = o["due"]
-        reads = [r for r in self.s["reads"] if d - EARLY - SLOW_STEP <= r[0] <= d + LATE + SLOW_STEP]
+        slow = SLOW_STEP + JITTER
+        reads = [r for r in self.s["reads"] if d - EARLY - slow <= r[0] <= d + LATE + slow]
         if not reads or reads[0][0] > d - EARLY or reads[-1][0] < d + LATE:
             return False
-        if not all(r[2] and r[1] not in UNKNOWN for r in reads if d - EARLY <= r[0] <= d + LATE):
+        if not all(r[2] and known_status(r[1]) is not None for r in reads if d - EARLY <= r[0] <= d + LATE):
             return False
         for a, b in zip(reads, reads[1:]):
-            limit = STEP if d - HOT[0] <= a[0] < d + HOT[1] else SLOW_STEP
+            limit = STEP if d - HOT[0] <= a[0] < d + HOT[1] else slow
             if b[0] - a[0] > limit:
                 return False
         return True
@@ -357,7 +360,7 @@ class Exercise:
 
     def _unclassified(self, o):
         """A history row in the window whose status can't be read: it might be the exercise."""
-        return any(st is None and any(a <= at <= b for a, b in self._windows(o))
+        return any(known_status(st) is None and any(a <= at <= b for a, b in self._windows(o))
                    for at, st, _ in self.s["history"])
 
     def _band(self):

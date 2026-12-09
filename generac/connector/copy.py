@@ -219,7 +219,8 @@ HOWTO_FAULT = ("Clear a generator fault", (
 HOWTO_BATTERY = ("Check the starting battery", (
     "Check the generator has utility power: its battery charger runs from it.",
     "On the controller, open the BATTERY menu. It shows Good, Inspect Battery or Check Battery.",
-    "If it shows Check Battery, have the Generac dealer replace the battery. Otherwise, call the dealer.",
+    "If it shows Check Battery, have the Generac dealer replace the battery. If it shows Good or Inspect Battery, "
+    "ask the dealer to check the battery and its charger.",
 ))
 HOWTO_WARNING = ("Check a generator warning", (
     "Read the warning on the generator's controller screen or in the Mobile Link app.",
@@ -238,7 +239,7 @@ HOWTO_AUTO = ("Put the generator back in AUTO", (
 ))
 HOWTO_SERVICE = ("Book the generator's service", (
     "Book the yearly service with the Generac dealer.",
-    "After the service, the reminder is cleared by pressing ENTER on the controller.",
+    "After the service, press ENTER on the controller to clear the reminder, if the dealer hasn't already.",
 ))
 HOWTO_ONLINE = ("Get the generator back online", (
     "Check the generator has power and its network cable is plugged in.",

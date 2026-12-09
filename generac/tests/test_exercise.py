@@ -4,6 +4,7 @@ The fake's schedule (fixtures/exercise_schedule.json) is weekly, Sunday 19:04 UT
 """
 
 import datetime as dt
+import itertools
 import unittest
 from zoneinfo import ZoneInfo
 
@@ -363,6 +364,42 @@ class ExerciseEvidenceTests(_ExerciseRig):
         self.cloud.at(SUNDAY + 9 * MIN, apparatusStatus=1, statusLabel="Ready to run")
         self.until(SUNDAY + 8 * 3600)
         self.assertEqual(self.occ()["result"], "ok")
+
+
+class PacingTests(_ExerciseRig):
+    """5-minute polls stay 5 minutes apart however long a pass takes; coverage allows a late wake-up
+    but not a skipped poll."""
+
+    def _slow_gaps(self):
+        r = [x[0] for x in self.conn.state["exercise"]["reads"] if SUNDAY + 35 * MIN <= x[0] <= SUNDAY + 2 * 3600]
+        return [b - a for a, b in zip(r, r[1:])]
+
+    def test_pass_time_doesnt_stretch_the_poll_interval(self):
+        self.pass_time = 20.0
+        self.connect()
+        self.until(SUNDAY + 4 * 3600)
+        gaps = self._slow_gaps()
+        self.assertTrue(gaps)
+        self.assertLessEqual(max(gaps), 300.0 + 1e-6, gaps)
+
+    def test_a_miss_is_proved_with_pass_overhead_and_late_wake_ups(self):
+        self.pass_time = 0.15
+        lateness = itertools.cycle((0.0, 3.0, 12.0, 25.0, 0.5))
+        self.wake_late = lambda: next(lateness)
+        self.connect()
+        self.until(SUNDAY + 4 * 3600)
+        self.assertGreater(max(self._slow_gaps()), 300.0)  # the wake-ups really were late
+        self.assertEqual(self.occ()["result"], "missed")
+        self.assertIn("exercise_missed", self.active())
+
+    def test_a_skipped_poll_proves_nothing(self):
+        self.connect()
+        self.until(SUNDAY + 60 * MIN)
+        last = self.conn.state["exercise"]["reads"][-1][0]
+        self.clock.t = last + 600  # the poll due at last + 300 never happened
+        self.until(SUNDAY + 4 * 3600)
+        self.assertEqual(self.occ()["result"], "unconfirmed")
+        self.assertNotIn("exercise_missed", self.active())
 
 
 class ParseTests(unittest.TestCase):

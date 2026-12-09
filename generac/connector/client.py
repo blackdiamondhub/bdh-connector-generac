@@ -911,6 +911,17 @@ class HistoryPage:
     count: int
 
 
+def known_status(value):
+    """Mobile Link's status code when it has a meaning (1-8), else None.
+
+    The one place every unknown form is folded: a missing or non-integer value, Mobile Link's own
+    0 "Unknown", and any code it hasn't used before. Exercise evidence (details reads and history
+    rows alike) goes through this, so an unknown status can never count as a known one.
+    """
+    v = _int(value)
+    return v if v is not None and 1 <= v <= 8 else None
+
+
 def parse_history_page(raw):
     """A :class:`HistoryPage` from ``{"statusHistory": [{type, message, eventOccurred}, ...]}``, else None.
 
@@ -927,9 +938,7 @@ def parse_history_page(raw):
         at = parse_time(item.get("eventOccurred"))
         if at is None:
             return None
-        status = _int(item.get("type"))
-        out.append(HistoryEntry(at, status if status is not None and 0 <= status <= 8 else None,
-                                _text(item.get("message"))))
+        out.append(HistoryEntry(at, known_status(item.get("type")), _text(item.get("message"))))
     return HistoryPage(tuple(sorted(out, key=lambda e: e.at, reverse=True)), len(raw["statusHistory"]))
 
 

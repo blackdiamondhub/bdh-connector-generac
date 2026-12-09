@@ -78,6 +78,27 @@ class SurvivalTests(Rig):
         self.assertFalse(t.is_alive())
         self.assertEqual(len(calls), 3)
 
+    def test_the_thread_sleeps_to_a_deadline_not_after_the_pass(self):
+        """A 20 s pass with a 300 s cadence sleeps 280 s: passes start 300 s apart."""
+        t = [0.0]
+        waits = []
+
+        class Stop:
+            def is_set(self):
+                return len(waits) >= 3
+
+            def wait(self, s):
+                waits.append(s)
+                t[0] += s
+
+        class Slow:
+            def pass_once(self):
+                t[0] += 20.0
+                return 300.0
+
+        worker._run(Stop(), Slow(), mono=lambda: t[0])
+        self.assertEqual(waits, [280.0, 280.0, 280.0])
+
     def test_garbage_from_the_vendor_is_survived(self):
         self.connect()
         for junk in (None, [], "x", {"apparatusId": "nope"}, {"apparatusId": 100001, "apparatusStatus": "?"}):

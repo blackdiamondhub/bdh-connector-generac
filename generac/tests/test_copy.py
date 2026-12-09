@@ -179,6 +179,26 @@ class SettingsCopyPinTests(unittest.TestCase):
             self.assertNotIn("saving the password again", s.lower())
             self.assertNotRegex(s.lower(), r"(save|saving|re-?save)\w* (it|the password) again")
 
+    def test_the_approved_battery_and_service_steps(self):
+        self.assertEqual(words.HOWTO_BATTERY[1][-1],
+                         "If it shows Check Battery, have the Generac dealer replace the battery. If it shows Good "
+                         "or Inspect Battery, ask the dealer to check the battery and its charger.")
+        self.assertEqual(words.HOWTO_SERVICE[1][1],
+                         "After the service, press ENTER on the controller to clear the reminder, "
+                         "if the dealer hasn't already.")
+
+    def test_only_timed_blocks_say_the_hub_tries_again_by_itself(self):
+        """"Tries again by itself" is said only of the blocks the gate retries on a timer (session.TIMED_BLOCKS)."""
+        from generac.connector import session
+
+        now = SUNDAY
+        for reason in ("refused", "mfa", "blocked", "unexpected"):
+            for retry_at in (None, SUNDAY + 86400):
+                for text in (words.note_signin(reason, retry_at, SP, now)[1],
+                             words.login_text(reason, retry_at, SP, now)):
+                    self.assertEqual("tries again by itself" in text, reason in session.TIMED_BLOCKS,
+                                     (reason, text))
+
     def test_settings_help_promises_no_outage_alerts(self):
         for s in contract.SETTINGS:
             for text in (s.label, s.help):

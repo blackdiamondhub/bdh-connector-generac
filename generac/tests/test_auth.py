@@ -129,6 +129,11 @@ class Auth0SessionCookieTests(Rig):
         self.assertEqual(self.conn.gate.block["reason"], "unexpected")
         self.run_for(23 * H)
         self.assertEqual([c for c in self.cloud.calls if c == "authorize"], ["authorize"])  # held a day
+        # ...then the hub tries again by itself, as the sign-in copy says (no settings change needed).
+        self.cloud.custom_prompt = None
+        self.run_for(2 * H)
+        self.assertEqual(self.cloud.calls.count("authorize"), 2)
+        self.assertIn("details", self.cloud.calls)
 
     def test_a_custom_prompt_after_the_email_stops_the_sign_in(self):
         self._custom_prompt("identifier", ["authorize", "identifier"])
